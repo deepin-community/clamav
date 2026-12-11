@@ -11,10 +11,29 @@
 
 [package]
 edition = "2021"
-rust-version = "1.63.0"
+rust-version = "1.85.0"
 name = "image"
-version = "0.24.9"
+version = "0.25.9"
 authors = ["The image-rs Developers"]
+build = false
+exclude = [
+    "src/png/testdata/*",
+    "examples/*",
+    "tests/*",
+]
+include = [
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/README.md",
+    "/CHANGES.md",
+    "/src/",
+    "/benches/",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Imaging library. Provides basic image processing and encoders/decoders for common image formats."
 homepage = "https://github.com/image-rs/image"
 documentation = "https://docs.rs/image"
@@ -28,20 +47,92 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/image-rs/image"
 resolver = "2"
 
+[package.metadata.cargo-semver-checks.lints.enum_discriminants_undefined_non_unit_variant]
+level = "warn"
+
 [package.metadata.docs.rs]
 all-features = true
-include = [
-    "/LICENSE-APACHE",
-    "/LICENSE-MIT",
-    "/README.md",
-    "/CHANGES.md",
-    "/src/",
-    "/benches/",
-]
 rustdoc-args = [
     "--cfg",
     "docsrs",
 ]
+
+[features]
+avif = [
+    "dep:ravif",
+    "dep:rgb",
+]
+avif-native = [
+    "dep:mp4parse",
+    "dep:dav1d",
+]
+benchmarks = []
+bmp = []
+color_quant = ["dep:color_quant"]
+dds = []
+default = [
+    "rayon",
+    "default-formats",
+]
+default-formats = [
+    "avif",
+    "bmp",
+    "dds",
+    "exr",
+    "ff",
+    "gif",
+    "hdr",
+    "ico",
+    "jpeg",
+    "png",
+    "pnm",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+]
+exr = ["dep:exr"]
+ff = []
+gif = [
+    "dep:gif",
+    "dep:color_quant",
+]
+hdr = []
+ico = [
+    "bmp",
+    "png",
+]
+jpeg = [
+    "dep:zune-core",
+    "dep:zune-jpeg",
+]
+nasm = ["ravif?/asm"]
+png = ["dep:png"]
+pnm = []
+qoi = ["dep:qoi"]
+rayon = [
+    "dep:rayon",
+    "ravif?/threading",
+    "exr?/rayon",
+]
+serde = ["dep:serde"]
+tga = []
+tiff = ["dep:tiff"]
+webp = ["dep:image-webp"]
+
+[lib]
+name = "image"
+path = "src/lib.rs"
+
+[[bench]]
+name = "blur"
+path = "benches/blur.rs"
+harness = false
+
+[[bench]]
+name = "copy_from"
+path = "benches/copy_from.rs"
+harness = false
 
 [[bench]]
 name = "decode"
@@ -54,46 +145,40 @@ path = "benches/encode.rs"
 harness = false
 
 [[bench]]
-name = "copy_from"
+name = "fast_blur"
+path = "benches/fast_blur.rs"
 harness = false
 
 [dependencies.bytemuck]
 version = "1.8.0"
 features = ["extern_crate_alloc"]
 
-[dependencies.byteorder]
-version = "1.3.2"
+[dependencies.byteorder-lite]
+version = "0.1.0"
 
 [dependencies.color_quant]
 version = "1.1"
-
-[dependencies.dav1d]
-version = "0.10.2"
 optional = true
 
-[dependencies.dcv-color-primitives]
-version = "0.6.1"
+[dependencies.dav1d]
+version = "0.10.3"
 optional = true
 
 [dependencies.exr]
-version = "1.5.0"
+version = "1.74.0"
 optional = true
+default-features = false
 
 [dependencies.gif]
-version = "0.13"
+version = "0.14.0"
 optional = true
 
-[dependencies.jpeg]
-version = "0.3.0"
+[dependencies.image-webp]
+version = "0.2.0"
 optional = true
-default-features = false
-package = "jpeg-decoder"
 
-[dependencies.libwebp]
-version = "0.2.2"
-optional = true
-default-features = false
-package = "webp"
+[dependencies.moxcms]
+version = "0.7.4"
 
 [dependencies.mp4parse]
 version = "0.17.0"
@@ -103,7 +188,7 @@ optional = true
 version = "0.2.0"
 
 [dependencies.png]
-version = "0.17.6"
+version = "0.18.0"
 optional = true
 
 [dependencies.qoi]
@@ -111,19 +196,35 @@ version = "0.4"
 optional = true
 
 [dependencies.ravif]
-version = "0.11.0"
+version = "0.12"
 optional = true
+default-features = false
 
 [dependencies.rayon]
 version = "1.7.0"
 optional = true
 
 [dependencies.rgb]
-version = "0.8.25"
+version = "0.8.48"
+optional = true
+default-features = false
+
+[dependencies.serde]
+version = "1.0.214"
+features = ["derive"]
 optional = true
 
 [dependencies.tiff]
-version = "0.9.0"
+version = "0.10.3"
+optional = true
+
+[dependencies.zune-core]
+version = "0.5.0"
+optional = true
+default-features = false
+
+[dependencies.zune-jpeg]
+version = "0.5.5"
 optional = true
 
 [dev-dependencies.crc32fast]
@@ -135,64 +236,8 @@ version = "0.5.0"
 [dev-dependencies.glob]
 version = "0.3"
 
-[dev-dependencies.jpeg]
-version = "0.3.0"
-features = ["platform_independent"]
-default-features = false
-package = "jpeg-decoder"
-
 [dev-dependencies.num-complex]
 version = "0.4"
 
 [dev-dependencies.quickcheck]
 version = "1"
-
-[features]
-avif = ["avif-encoder"]
-avif-decoder = [
-    "mp4parse",
-    "dcv-color-primitives",
-    "dav1d",
-]
-avif-encoder = [
-    "ravif",
-    "rgb",
-]
-benchmarks = []
-bmp = []
-dds = ["dxt"]
-default = [
-    "gif",
-    "jpeg",
-    "ico",
-    "png",
-    "pnm",
-    "tga",
-    "tiff",
-    "webp",
-    "bmp",
-    "hdr",
-    "dxt",
-    "dds",
-    "farbfeld",
-    "jpeg_rayon",
-    "openexr",
-    "qoi",
-]
-dxt = []
-farbfeld = []
-hdr = []
-ico = [
-    "bmp",
-    "png",
-]
-jpeg_rayon = ["jpeg/rayon"]
-openexr = ["exr"]
-pnm = []
-qoi = ["dep:qoi"]
-tga = []
-webp = []
-webp-encoder = [
-    "libwebp",
-    "webp",
-]

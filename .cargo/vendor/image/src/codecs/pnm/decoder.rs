@@ -1,10 +1,9 @@
 use std::error;
 use std::fmt::{self, Display};
-use std::io::{self, BufRead, Cursor, Read};
-use std::marker::PhantomData;
-use std::mem;
+use std::io::{self, Read};
+use std::mem::size_of;
 use std::num::ParseIntError;
-use std::str::{self, FromStr};
+use std::str;
 
 use super::{ArbitraryHeader, ArbitraryTuplType, BitmapHeader, GraymapHeader, PixmapHeader};
 use super::{HeaderRecord, PnmHeader, PnmSubtype, SampleEncoding};
@@ -12,10 +11,10 @@ use crate::color::{ColorType, ExtendedColorType};
 use crate::error::{
     DecodingError, ImageError, ImageResult, UnsupportedError, UnsupportedErrorKind,
 };
-use crate::image::{self, ImageDecoder, ImageFormat};
-use crate::utils;
+use crate::io::ReadExt;
+use crate::{utils, ImageDecoder, ImageFormat};
 
-use byteorder::{BigEndian, ByteOrder, NativeEndian};
+use byteorder_lite::{BigEndian, ByteOrder, NativeEndian};
 
 /// All errors that can occur when attempting to parse a PNM
 #[derive(Debug, Clone)]
@@ -29,8 +28,8 @@ enum DecoderError {
     NonAsciiByteInHeader(u8),
     /// The PAM header contained a non-ASCII byte
     NonAsciiLineInPamHeader,
-    /// A sample string contained a non-ASCII byte
-    NonAsciiSample,
+    /// Couldn't parse an integer: expected but did not get an ASCII digit
+    InvalidDigit(ErrorDataSource),
 
     /// The byte after the P7 magic was not 0x0A NEWLINE
     NotNewlineAfterP7Magic(u8),
@@ -78,7 +77,7 @@ enum DecoderError {
     TupleTypeUnrecognised,
 
     /// Overflowed the specified value when parsing
-    Overflow,
+    Overflow(ErrorDataSource),
 }
 
 impl Display for DecoderError {
@@ -89,29 +88,27 @@ impl Display for DecoderError {
                 magic[0], magic[1]
             )),
             DecoderError::UnparsableValue(src, data, err) => {
-                f.write_fmt(format_args!("Error parsing {:?} as {}: {}", data, src, err))
+                f.write_fmt(format_args!("Error parsing {data:?} as {src}: {err}"))
             }
 
             DecoderError::NonAsciiByteInHeader(c) => {
-                f.write_fmt(format_args!("Non-ASCII character {:#04X?} in header", c))
+                f.write_fmt(format_args!("Non-ASCII character {c:#04X?} in header"))
             }
             DecoderError::NonAsciiLineInPamHeader => f.write_str("Non-ASCII line in PAM header"),
-            DecoderError::NonAsciiSample => {
-                f.write_str("Non-ASCII character where sample value was expected")
+            DecoderError::InvalidDigit(src) => {
+                f.write_fmt(format_args!("Non-ASCII-digit character when parsing number in {src}"))
             }
 
             DecoderError::NotNewlineAfterP7Magic(c) => f.write_fmt(format_args!(
-                "Expected newline after P7 magic, got {:#04X?}",
-                c
+                "Expected newline after P7 magic, got {c:#04X?}"
             )),
             DecoderError::UnexpectedPnmHeaderEnd => f.write_str("Unexpected end of PNM header"),
 
             DecoderError::HeaderLineDuplicated(line) => {
-                f.write_fmt(format_args!("Duplicate {} line", line))
+                f.write_fmt(format_args!("Duplicate {line} line"))
             }
             DecoderError::HeaderLineUnknown(identifier) => f.write_fmt(format_args!(
-                "Unknown header line with identifier {:?}",
-                identifier
+                "Unknown header line with identifier {identifier:?}"
             )),
             DecoderError::HeaderLineMissing {
                 height,
@@ -119,19 +116,17 @@ impl Display for DecoderError {
                 depth,
                 maxval,
             } => f.write_fmt(format_args!(
-                "Missing header line: have height={:?}, width={:?}, depth={:?}, maxval={:?}",
-                height, width, depth, maxval
+                "Missing header line: have height={height:?}, width={width:?}, depth={depth:?}, maxval={maxval:?}"
             )),
 
             DecoderError::InputTooShort => {
                 f.write_str("Not enough data was provided to the Decoder to decode the image")
             }
             DecoderError::UnexpectedByteInRaster(c) => f.write_fmt(format_args!(
-                "Unexpected character {:#04X?} within sample raster",
-                c
+                "Unexpected character {c:#04X?} within sample raster"
             )),
             DecoderError::SampleOutOfBounds(val) => {
-                f.write_fmt(format_args!("Sample value {} outside of bounds", val))
+                f.write_fmt(format_args!("Sample value {val} outside of bounds"))
             }
             DecoderError::MaxvalZero => f.write_str("Image MAXVAL is zero"),
             DecoderError::MaxvalTooBig(maxval) => {
@@ -154,7 +149,9 @@ impl Display for DecoderError {
                 tuple_type.name()
             )),
             DecoderError::TupleTypeUnrecognised => f.write_str("Tuple type not recognized"),
-            DecoderError::Overflow => f.write_str("Overflow when parsing value"),
+            DecoderError::Overflow(src) => f.write_fmt(format_args!(
+                "Overflow when parsing integer in {src}"
+            ))
         }
     }
 }
@@ -226,10 +223,15 @@ impl Display for ErrorDataSource {
 enum TupleType {
     PbmBit,
     BWBit,
+    BWAlphaBit,
     GrayU8,
+    GrayAlphaU8,
     GrayU16,
+    GrayAlphaU16,
     RGBU8,
+    RGBAlphaU8,
     RGBU16,
+    RGBAlphaU16,
 }
 
 trait Sample {
@@ -237,7 +239,7 @@ trait Sample {
 
     /// Representation size in bytes
     fn sample_size() -> u32 {
-        std::mem::size_of::<Self::Representation>() as u32
+        size_of::<Self::Representation>() as u32
     }
     fn bytelen(width: u32, height: u32, samples: u32) -> ImageResult<usize> {
         Ok((width * height * samples * Self::sample_size()) as usize)
@@ -262,7 +264,7 @@ pub struct PnmDecoder<R> {
     tuple: TupleType,
 }
 
-impl<R: BufRead> PnmDecoder<R> {
+impl<R: Read> PnmDecoder<R> {
     /// Create a new decoder that decodes from the stream ```read```
     pub fn new(mut buffered_read: R) -> ImageResult<PnmDecoder<R>> {
         let magic = buffered_read.read_magic_constant()?;
@@ -303,6 +305,11 @@ impl<R: BufRead> PnmDecoder<R> {
         }
 
         Ok(decoder)
+    }
+
+    /// Get the header of the decoded image.
+    pub fn header(&self) -> &PnmHeader {
+        &self.header
     }
 
     /// Extract the reader and header after an image has been read.
@@ -362,7 +369,7 @@ impl<R: BufRead> PnmDecoder<R> {
     }
 }
 
-trait HeaderReader: BufRead {
+trait HeaderReader: Read {
     /// Reads the two magic constant bytes
     fn read_magic_constant(&mut self) -> ImageResult<[u8; 2]> {
         let mut magic: [u8; 2] = [0, 0];
@@ -370,11 +377,11 @@ trait HeaderReader: BufRead {
         Ok(magic)
     }
 
-    /// Reads a string as well as a single whitespace after it, ignoring comments
-    fn read_next_string(&mut self) -> ImageResult<String> {
-        let mut bytes = Vec::new();
-
+    /// Reads an integer as well as a single whitespace after it, ignoring comments
+    /// and leading whitespace
+    fn read_next_u32(&mut self) -> ImageResult<u32> {
         // pair input bytes with a bool mask to remove comments
+        #[allow(clippy::unbuffered_bytes)]
         let mark_comments = self.bytes().scan(true, |partof, read| {
             let byte = match read {
                 Err(err) => return Some((*partof, Err(err))),
@@ -386,10 +393,15 @@ trait HeaderReader: BufRead {
             Some((cur_enabled, Ok(byte)))
         });
 
+        // Streaming parse of the integer. To match Netpbm, this accepts values
+        // with leading zeros, like 000005, but no leading + or -
+        let mut value: u32 = 0;
+        let mut found_digit = false;
+
         for (_, byte) in mark_comments.filter(|e| e.0) {
             match byte {
-                Ok(b'\t') | Ok(b'\n') | Ok(b'\x0b') | Ok(b'\x0c') | Ok(b'\r') | Ok(b' ') => {
-                    if !bytes.is_empty() {
+                Ok(b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ') => {
+                    if found_digit {
                         break; // We're done as we already have some content
                     }
                 }
@@ -397,32 +409,43 @@ trait HeaderReader: BufRead {
                     return Err(DecoderError::NonAsciiByteInHeader(byte).into())
                 }
                 Ok(byte) => {
-                    bytes.push(byte);
+                    let digit = match byte {
+                        b'0'..=b'9' => u32::from(byte - b'0'),
+                        _ => {
+                            return Err(DecoderError::InvalidDigit(ErrorDataSource::Preamble).into())
+                        }
+                    };
+                    value = value
+                        .checked_mul(10)
+                        .ok_or(DecoderError::Overflow(ErrorDataSource::Preamble))?;
+                    value = value
+                        .checked_add(digit)
+                        .ok_or(DecoderError::Overflow(ErrorDataSource::Preamble))?;
+                    found_digit = true;
                 }
                 Err(_) => break,
             }
         }
 
-        if bytes.is_empty() {
+        if !found_digit {
             return Err(ImageError::IoError(io::ErrorKind::UnexpectedEof.into()));
         }
 
-        if !bytes.as_slice().is_ascii() {
-            // We have only filled the buffer with characters for which `byte.is_ascii()` holds.
-            unreachable!("Non-ASCII character should have returned sooner")
-        }
-
-        let string = String::from_utf8(bytes)
-            // We checked the precondition ourselves a few lines before, `bytes.as_slice().is_ascii()`.
-            .unwrap_or_else(|_| unreachable!("Only ASCII characters should be decoded"));
-
-        Ok(string)
+        Ok(value)
     }
 
-    fn read_next_u32(&mut self) -> ImageResult<u32> {
-        let s = self.read_next_string()?;
-        s.parse::<u32>()
-            .map_err(|err| DecoderError::UnparsableValue(ErrorDataSource::Preamble, s, err).into())
+    fn read_next_line(&mut self) -> ImageResult<String> {
+        let mut buffer = Vec::new();
+        loop {
+            let mut byte = [0];
+            if self.read(&mut byte)? == 0 || byte[0] == b'\n' {
+                break;
+            }
+            buffer.push(byte[0]);
+        }
+
+        String::from_utf8(buffer)
+            .map_err(|e| ImageError::Decoding(DecodingError::new(ImageFormat::Pnm.into(), e)))
     }
 
     fn read_bitmap_header(&mut self, encoding: SampleEncoding) -> ImageResult<BitmapHeader> {
@@ -430,8 +453,8 @@ trait HeaderReader: BufRead {
         let height = self.read_next_u32()?;
         Ok(BitmapHeader {
             encoding,
-            width,
             height,
+            width,
         })
     }
 
@@ -457,8 +480,8 @@ trait HeaderReader: BufRead {
         let maxval = self.read_next_u32()?;
         Ok(PixmapHeader {
             encoding,
-            width,
             height,
+            width,
             maxval,
         })
     }
@@ -480,6 +503,7 @@ trait HeaderReader: BufRead {
             }
         }
 
+        #[allow(clippy::unbuffered_bytes)]
         match self.bytes().next() {
             None => return Err(ImageError::IoError(io::ErrorKind::UnexpectedEof.into())),
             Some(Err(io)) => return Err(ImageError::IoError(io)),
@@ -487,16 +511,15 @@ trait HeaderReader: BufRead {
             Some(Ok(c)) => return Err(DecoderError::NotNewlineAfterP7Magic(c).into()),
         }
 
-        let mut line = String::new();
+        let mut line;
         let mut height: Option<u32> = None;
         let mut width: Option<u32> = None;
         let mut depth: Option<u32> = None;
         let mut maxval: Option<u32> = None;
         let mut tupltype: Option<String> = None;
         loop {
-            line.truncate(0);
-            let len = self.read_line(&mut line)?;
-            if len == 0 {
+            line = self.read_next_line()?;
+            if line.is_empty() {
                 return Err(DecoderError::UnexpectedPnmHeaderEnd.into());
             }
             if line.as_bytes()[0] == b'#' {
@@ -532,17 +555,14 @@ trait HeaderReader: BufRead {
             }
         }
 
-        let (h, w, d, m) = match (height, width, depth, maxval) {
-            (Some(h), Some(w), Some(d), Some(m)) => (h, w, d, m),
-            _ => {
-                return Err(DecoderError::HeaderLineMissing {
-                    height,
-                    width,
-                    depth,
-                    maxval,
-                }
-                .into())
+        let (Some(h), Some(w), Some(d), Some(m)) = (height, width, depth, maxval) else {
+            return Err(DecoderError::HeaderLineMissing {
+                height,
+                width,
+                depth,
+                maxval,
             }
+            .into());
         };
 
         let tupltype = match tupltype {
@@ -568,27 +588,9 @@ trait HeaderReader: BufRead {
     }
 }
 
-impl<R> HeaderReader for R where R: BufRead {}
+impl<R> HeaderReader for R where R: Read {}
 
-/// Wrapper struct around a `Cursor<Vec<u8>>`
-pub struct PnmReader<R>(Cursor<Vec<u8>>, PhantomData<R>);
-impl<R> Read for PnmReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        if self.0.position() == 0 && buf.is_empty() {
-            mem::swap(buf, self.0.get_mut());
-            Ok(buf.len())
-        } else {
-            self.0.read_to_end(buf)
-        }
-    }
-}
-
-impl<'a, R: 'a + Read> ImageDecoder<'a> for PnmDecoder<R> {
-    type Reader = PnmReader<R>;
-
+impl<R: Read> ImageDecoder for PnmDecoder<R> {
     fn dimensions(&self) -> (u32, u32) {
         (self.header.width(), self.header.height())
     }
@@ -597,10 +599,15 @@ impl<'a, R: 'a + Read> ImageDecoder<'a> for PnmDecoder<R> {
         match self.tuple {
             TupleType::PbmBit => ColorType::L8,
             TupleType::BWBit => ColorType::L8,
+            TupleType::BWAlphaBit => ColorType::La8,
             TupleType::GrayU8 => ColorType::L8,
+            TupleType::GrayAlphaU8 => ColorType::La8,
             TupleType::GrayU16 => ColorType::L16,
+            TupleType::GrayAlphaU16 => ColorType::La16,
             TupleType::RGBU8 => ColorType::Rgb8,
+            TupleType::RGBAlphaU8 => ColorType::Rgba8,
             TupleType::RGBU16 => ColorType::Rgb16,
+            TupleType::RGBAlphaU16 => ColorType::Rgba16,
         }
     }
 
@@ -608,18 +615,16 @@ impl<'a, R: 'a + Read> ImageDecoder<'a> for PnmDecoder<R> {
         match self.tuple {
             TupleType::PbmBit => ExtendedColorType::L1,
             TupleType::BWBit => ExtendedColorType::L1,
+            TupleType::BWAlphaBit => ExtendedColorType::La1,
             TupleType::GrayU8 => ExtendedColorType::L8,
+            TupleType::GrayAlphaU8 => ExtendedColorType::La8,
             TupleType::GrayU16 => ExtendedColorType::L16,
+            TupleType::GrayAlphaU16 => ExtendedColorType::La16,
             TupleType::RGBU8 => ExtendedColorType::Rgb8,
+            TupleType::RGBAlphaU8 => ExtendedColorType::Rgba8,
             TupleType::RGBU16 => ExtendedColorType::Rgb16,
+            TupleType::RGBAlphaU16 => ExtendedColorType::Rgba16,
         }
-    }
-
-    fn into_reader(self) -> ImageResult<Self::Reader> {
-        Ok(PnmReader(
-            Cursor::new(image::decoder_to_vec(self)?),
-            PhantomData,
-        ))
     }
 
     fn read_image(mut self, buf: &mut [u8]) -> ImageResult<()> {
@@ -627,11 +632,20 @@ impl<'a, R: 'a + Read> ImageDecoder<'a> for PnmDecoder<R> {
         match self.tuple {
             TupleType::PbmBit => self.read_samples::<PbmBit>(1, buf),
             TupleType::BWBit => self.read_samples::<BWBit>(1, buf),
+            TupleType::BWAlphaBit => self.read_samples::<BWBit>(2, buf),
             TupleType::RGBU8 => self.read_samples::<U8>(3, buf),
+            TupleType::RGBAlphaU8 => self.read_samples::<U8>(4, buf),
             TupleType::RGBU16 => self.read_samples::<U16>(3, buf),
+            TupleType::RGBAlphaU16 => self.read_samples::<U16>(4, buf),
             TupleType::GrayU8 => self.read_samples::<U8>(1, buf),
+            TupleType::GrayAlphaU8 => self.read_samples::<U8>(2, buf),
             TupleType::GrayU16 => self.read_samples::<U16>(1, buf),
+            TupleType::GrayAlphaU16 => self.read_samples::<U16>(2, buf),
         }
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+        (*self).read_image(buf)
     }
 }
 
@@ -644,29 +658,24 @@ impl<R: Read> PnmDecoder<R> {
                 let bytecount = S::bytelen(width, height, components)?;
 
                 let mut bytes = vec![];
-                self.reader
-                    .by_ref()
-                    // This conversion is potentially lossy but unlikely and in that case we error
-                    // later anyways.
-                    .take(bytecount as u64)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() != bytecount {
-                    return Err(DecoderError::InputTooShort.into());
-                }
+                self.reader.read_exact_vec(&mut bytes, bytecount)?;
 
-                let width: usize = width.try_into().map_err(|_| DecoderError::Overflow)?;
-                let components: usize =
-                    components.try_into().map_err(|_| DecoderError::Overflow)?;
+                let width: usize = width
+                    .try_into()
+                    .map_err(|_| DecoderError::Overflow(ErrorDataSource::Sample))?;
+                let components: usize = components
+                    .try_into()
+                    .map_err(|_| DecoderError::Overflow(ErrorDataSource::Sample))?;
                 let row_size = width
                     .checked_mul(components)
-                    .ok_or(DecoderError::Overflow)?;
+                    .ok_or(DecoderError::Overflow(ErrorDataSource::Sample))?;
 
                 S::from_bytes(&bytes, row_size, buf)?;
             }
             SampleEncoding::Ascii => {
                 self.read_ascii::<S>(buf)?;
             }
-        };
+        }
 
         // Scale samples if 8bit or 16bit is not saturated
         let current_sample_max = self.header.maximal_sample();
@@ -676,13 +685,13 @@ impl<R: Read> PnmDecoder<R> {
             let factor = target_sample_max as f32 / current_sample_max as f32;
 
             if S::sample_size() == 1 {
-                buf.iter_mut().for_each(|v| {
-                    *v = (*v as f32 * factor).round() as u8;
-                })
+                for v in buf.iter_mut() {
+                    *v = (f32::from(*v) * factor).round() as u8;
+                }
             } else if S::sample_size() == 2 {
                 for chunk in buf.chunks_exact_mut(2) {
                     let v = NativeEndian::read_u16(chunk);
-                    NativeEndian::write_u16(chunk, (v as f32 * factor).round() as u16);
+                    NativeEndian::write_u16(chunk, (f32::from(v) * factor).round() as u16);
                 }
             }
         }
@@ -700,29 +709,36 @@ impl<R: Read> PnmDecoder<R> {
     }
 }
 
-fn read_separated_ascii<T: FromStr<Err = ParseIntError>>(reader: &mut dyn Read) -> ImageResult<T>
-where
-    T::Err: Display,
-{
-    let is_separator = |v: &u8| matches! { *v, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ' };
+fn read_separated_ascii<T: TryFrom<u16>>(reader: &mut dyn Read) -> ImageResult<T> {
+    let is_separator = |v: &u8| matches!(*v, b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b' ');
 
-    let token = reader
+    let mut v: u16 = 0;
+    let mut had_any = false;
+    #[allow(clippy::unbuffered_bytes)]
+    for rc in reader
         .bytes()
-        .skip_while(|v| v.as_ref().ok().map(is_separator).unwrap_or(false))
-        .take_while(|v| v.as_ref().ok().map(|c| !is_separator(c)).unwrap_or(false))
-        .collect::<Result<Vec<u8>, _>>()?;
-
-    if !token.is_ascii() {
-        return Err(DecoderError::NonAsciiSample.into());
+        .skip_while(|v| v.as_ref().ok().is_some_and(is_separator))
+        .take_while(|v| v.as_ref().ok().is_some_and(|c| !is_separator(c)))
+    {
+        let c = rc?;
+        let digit = match c {
+            b'0'..=b'9' => u16::from(c - b'0'),
+            _ => return Err(DecoderError::InvalidDigit(ErrorDataSource::Sample).into()),
+        };
+        v = v
+            .checked_mul(10)
+            .ok_or(DecoderError::Overflow(ErrorDataSource::Sample))?;
+        v = v
+            .checked_add(digit)
+            .ok_or(DecoderError::Overflow(ErrorDataSource::Sample))?;
+        had_any = true;
     }
 
-    let string = str::from_utf8(&token)
-        // We checked the precondition ourselves a few lines before with `token.is_ascii()`.
-        .unwrap_or_else(|_| unreachable!("Only ASCII characters should be decoded"));
+    if !had_any {
+        return Err(DecoderError::InputTooShort.into());
+    }
 
-    string.parse().map_err(|err| {
-        DecoderError::UnparsableValue(ErrorDataSource::Sample, string.to_owned(), err).into()
-    })
+    Ok(T::try_from(v).or(Err(DecoderError::Overflow(ErrorDataSource::Sample)))?)
 }
 
 impl Sample for U8 {
@@ -770,13 +786,13 @@ impl Sample for PbmBit {
 
     fn bytelen(width: u32, height: u32, samples: u32) -> ImageResult<usize> {
         let count = width * samples;
-        let linelen = (count / 8) + ((count % 8) != 0) as u32;
+        let linelen = (count / 8) + u32::from((count % 8) != 0);
         Ok((linelen * height) as usize)
     }
 
     fn from_bytes(bytes: &[u8], row_size: usize, output_buf: &mut [u8]) -> ImageResult<()> {
         let mut expanded = utils::expand_bits(1, row_size.try_into().unwrap(), bytes);
-        for b in expanded.iter_mut() {
+        for b in &mut expanded {
             *b = !*b;
         }
         output_buf.copy_from_slice(&expanded);
@@ -784,6 +800,7 @@ impl Sample for PbmBit {
     }
 
     fn from_ascii(reader: &mut dyn Read, output_buf: &mut [u8]) -> ImageResult<()> {
+        #[allow(clippy::unbuffered_bytes)]
         let mut bytes = reader.bytes();
         for b in output_buf {
             loop {
@@ -854,19 +871,9 @@ impl DecodableImageHeader for ArbitraryHeader {
         match self.tupltype {
             _ if self.maxval == 0 => Err(DecoderError::MaxvalZero.into()),
             None if self.depth == 1 => Ok(TupleType::GrayU8),
-            None if self.depth == 2 => Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormat::Pnm.into(),
-                    UnsupportedErrorKind::Color(ExtendedColorType::La8),
-                ),
-            )),
+            None if self.depth == 2 => Ok(TupleType::GrayAlphaU8),
             None if self.depth == 3 => Ok(TupleType::RGBU8),
-            None if self.depth == 4 => Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormat::Pnm.into(),
-                    UnsupportedErrorKind::Color(ExtendedColorType::Rgba8),
-                ),
-            )),
+            None if self.depth == 4 => Ok(TupleType::RGBAlphaU8),
 
             Some(ArbitraryTuplType::BlackAndWhite) if self.maxval == 1 && self.depth == 1 => {
                 Ok(TupleType::BWBit)
@@ -903,31 +910,46 @@ impl DecodableImageHeader for ArbitraryHeader {
             }
             .into()),
 
-            Some(ArbitraryTuplType::BlackAndWhiteAlpha) => Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormat::Pnm.into(),
-                    UnsupportedErrorKind::GenericFeature(format!(
-                        "Color type {}",
-                        ArbitraryTuplType::BlackAndWhiteAlpha.name()
-                    )),
-                ),
-            )),
-            Some(ArbitraryTuplType::GrayscaleAlpha) => Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormat::Pnm.into(),
-                    UnsupportedErrorKind::Color(ExtendedColorType::La8),
-                ),
-            )),
-            Some(ArbitraryTuplType::RGBAlpha) => Err(ImageError::Unsupported(
-                UnsupportedError::from_format_and_kind(
-                    ImageFormat::Pnm.into(),
-                    UnsupportedErrorKind::Color(ExtendedColorType::Rgba8),
-                ),
-            )),
+            Some(ArbitraryTuplType::BlackAndWhiteAlpha) if self.depth == 2 && self.maxval == 1 => {
+                Ok(TupleType::BWAlphaBit)
+            }
+            Some(ArbitraryTuplType::BlackAndWhiteAlpha) => {
+                Err(DecoderError::InvalidDepthOrMaxval {
+                    tuple_type: ArbitraryTuplType::BlackAndWhiteAlpha,
+                    maxval: self.maxval,
+                    depth: self.depth,
+                }
+                .into())
+            }
+
+            Some(ArbitraryTuplType::GrayscaleAlpha) if self.depth == 2 && self.maxval <= 0xFF => {
+                Ok(TupleType::GrayAlphaU8)
+            }
+            Some(ArbitraryTuplType::GrayscaleAlpha) if self.depth == 2 && self.maxval <= 0xFFFF => {
+                Ok(TupleType::GrayAlphaU16)
+            }
+            Some(ArbitraryTuplType::GrayscaleAlpha) => Err(DecoderError::InvalidDepth {
+                tuple_type: ArbitraryTuplType::GrayscaleAlpha,
+                depth: self.depth,
+            }
+            .into()),
+
+            Some(ArbitraryTuplType::RGBAlpha) if self.depth == 4 && self.maxval <= 0xFF => {
+                Ok(TupleType::RGBAlphaU8)
+            }
+            Some(ArbitraryTuplType::RGBAlpha) if self.depth == 4 && self.maxval <= 0xFFFF => {
+                Ok(TupleType::RGBAlphaU16)
+            }
+            Some(ArbitraryTuplType::RGBAlpha) => Err(DecoderError::InvalidDepth {
+                tuple_type: ArbitraryTuplType::RGBAlpha,
+                depth: self.depth,
+            }
+            .into()),
+
             Some(ArbitraryTuplType::Custom(ref custom)) => Err(ImageError::Unsupported(
                 UnsupportedError::from_format_and_kind(
                     ImageFormat::Pnm.into(),
-                    UnsupportedErrorKind::GenericFeature(format!("Tuple type {:?}", custom)),
+                    UnsupportedErrorKind::GenericFeature(format!("Tuple type {custom:?}")),
                 ),
             )),
             None => Err(DecoderError::TupleTypeUnrecognised.into()),
@@ -984,6 +1006,46 @@ ENDHDR
         }
     }
 
+    /// Tests reading of a valid blackandwhite_alpha pam
+    #[test]
+    fn pam_blackandwhite_alpha() {
+        let pamdata = b"P7
+WIDTH 2
+HEIGHT 2
+DEPTH 2
+MAXVAL 1
+TUPLTYPE BLACKANDWHITE_ALPHA
+# Comment line
+ENDHDR
+\x01\x00\x00\x01\x01\x00\x00\x01";
+        let decoder = PnmDecoder::new(&pamdata[..]).unwrap();
+        assert_eq!(decoder.color_type(), ColorType::La8);
+        assert_eq!(decoder.original_color_type(), ExtendedColorType::La1);
+        assert_eq!(decoder.dimensions(), (2, 2));
+        assert_eq!(decoder.subtype(), PnmSubtype::ArbitraryMap);
+
+        let mut image = vec![0; decoder.total_bytes() as usize];
+        decoder.read_image(&mut image).unwrap();
+        assert_eq!(image, vec![0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF,]);
+        match PnmDecoder::new(&pamdata[..]).unwrap().into_inner() {
+            (
+                _,
+                PnmHeader {
+                    decoded:
+                        HeaderRecord::Arbitrary(ArbitraryHeader {
+                            width: 2,
+                            height: 2,
+                            maxval: 1,
+                            depth: 2,
+                            tupltype: Some(ArbitraryTuplType::BlackAndWhiteAlpha),
+                        }),
+                    encoded: _,
+                },
+            ) => (),
+            _ => panic!("Decoded header is incorrect"),
+        }
+    }
+
     /// Tests reading of a valid grayscale pam
     #[test]
     fn pam_grayscale() {
@@ -1021,6 +1083,55 @@ ENDHDR
                             depth: 1,
                             maxval: 255,
                             tupltype: Some(ArbitraryTuplType::Grayscale),
+                        }),
+                    encoded: _,
+                },
+            ) => (),
+            _ => panic!("Decoded header is incorrect"),
+        }
+    }
+
+    /// Tests reading of a valid grayscale_alpha pam
+    #[test]
+    fn pam_grayscale_alpha() {
+        let pamdata = b"P7
+HEIGHT 1
+WIDTH 2
+MAXVAL 65535
+DEPTH 2
+TUPLTYPE GRAYSCALE_ALPHA
+# Comment line
+ENDHDR
+\xdc\xba\x32\x10\xdc\xba\x32\x10";
+        let decoder = PnmDecoder::new(&pamdata[..]).unwrap();
+        assert_eq!(decoder.color_type(), ColorType::La16);
+        assert_eq!(decoder.original_color_type(), ExtendedColorType::La16);
+        assert_eq!(decoder.dimensions(), (2, 1));
+        assert_eq!(decoder.subtype(), PnmSubtype::ArbitraryMap);
+
+        let mut image = vec![0; decoder.total_bytes() as usize];
+        decoder.read_image(&mut image).unwrap();
+        assert_eq!(
+            image,
+            [
+                u16::to_ne_bytes(0xdcba),
+                u16::to_ne_bytes(0x3210),
+                u16::to_ne_bytes(0xdcba),
+                u16::to_ne_bytes(0x3210)
+            ]
+            .concat()
+        );
+        match PnmDecoder::new(&pamdata[..]).unwrap().into_inner() {
+            (
+                _,
+                PnmHeader {
+                    decoded:
+                        HeaderRecord::Arbitrary(ArbitraryHeader {
+                            width: 2,
+                            height: 1,
+                            maxval: 65535,
+                            depth: 2,
+                            tupltype: Some(ArbitraryTuplType::GrayscaleAlpha),
                         }),
                     encoded: _,
                 },
@@ -1071,11 +1182,51 @@ ENDHDR
         }
     }
 
+    /// Tests reading of a valid rgb_alpha pam
+    #[test]
+    fn pam_rgb_alpha() {
+        let pamdata = b"P7
+WIDTH 1
+HEIGHT 3
+DEPTH 4
+MAXVAL 15
+TUPLTYPE RGB_ALPHA
+# Comment line
+ENDHDR
+\x00\x01\x02\x03\x0a\x0b\x0c\x0d\x05\x06\x07\x08";
+        let decoder = PnmDecoder::new(&pamdata[..]).unwrap();
+        assert_eq!(decoder.color_type(), ColorType::Rgba8);
+        assert_eq!(decoder.original_color_type(), ExtendedColorType::Rgba8);
+        assert_eq!(decoder.dimensions(), (1, 3));
+        assert_eq!(decoder.subtype(), PnmSubtype::ArbitraryMap);
+
+        let mut image = vec![0; decoder.total_bytes() as usize];
+        decoder.read_image(&mut image).unwrap();
+        assert_eq!(image, b"\x00\x11\x22\x33\xaa\xbb\xcc\xdd\x55\x66\x77\x88",);
+        match PnmDecoder::new(&pamdata[..]).unwrap().into_inner() {
+            (
+                _,
+                PnmHeader {
+                    decoded:
+                        HeaderRecord::Arbitrary(ArbitraryHeader {
+                            width: 1,
+                            height: 3,
+                            maxval: 15,
+                            depth: 4,
+                            tupltype: Some(ArbitraryTuplType::RGBAlpha),
+                        }),
+                    encoded: _,
+                },
+            ) => (),
+            _ => panic!("Decoded header is incorrect"),
+        }
+    }
+
     #[test]
     fn pbm_binary() {
         // The data contains two rows of the image (each line is padded to the full byte). For
         // comments on its format, see documentation of `impl SampleType for PbmBit`.
-        let pbmbinary = [&b"P4 6 2\n"[..], &[0b01101100_u8, 0b10110111]].concat();
+        let pbmbinary = [&b"P4 6 2\n"[..], &[0b0110_1100_u8, 0b1011_0111]].concat();
         let decoder = PnmDecoder::new(&pbmbinary[..]).unwrap();
         assert_eq!(decoder.color_type(), ColorType::L8);
         assert_eq!(decoder.original_color_type(), ExtendedColorType::L1);
@@ -1311,5 +1462,47 @@ ENDHDR
         let decoder = PnmDecoder::new(&data[..]).unwrap();
         let mut image = vec![0; decoder.total_bytes() as usize];
         let _ = decoder.read_image(&mut image);
+    }
+
+    #[test]
+    fn data_too_short() {
+        let data = b"P3 16 16 1\n";
+        let decoder = PnmDecoder::new(&data[..]).unwrap();
+        let mut image = vec![0; decoder.total_bytes() as usize];
+
+        let _ = decoder.read_image(&mut image).unwrap_err();
+    }
+
+    #[test]
+    fn no_integers_with_plus() {
+        let data = b"P3 +1 1 1\n";
+        assert!(PnmDecoder::new(&data[..]).is_err());
+    }
+
+    #[test]
+    fn incomplete_pnm_header() {
+        let data = b"P5 2 3 \n";
+        assert!(PnmDecoder::new(&data[..]).is_err());
+    }
+
+    #[test]
+    fn leading_zeros() {
+        let data = b"P2 03 00000000000002 00100\n011 22 033\n44 055 66\n";
+        let decoder = PnmDecoder::new(&data[..]).unwrap();
+        let mut image = vec![0; decoder.total_bytes() as usize];
+        assert!(decoder.read_image(&mut image).is_ok());
+    }
+
+    #[test]
+    fn header_overflow() {
+        let data = b"P1 4294967295 4294967297\n";
+        assert!(PnmDecoder::new(&data[..]).is_err());
+    }
+
+    #[test]
+    fn header_large_dimension() {
+        let data = b"P4 1 01234567890\n";
+        let decoder = PnmDecoder::new(&data[..]).unwrap();
+        assert!(decoder.dimensions() == (1, 1234567890));
     }
 }

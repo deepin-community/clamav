@@ -1,17 +1,19 @@
+use crate::utils::vec_try_with_capacity;
 use std::cmp::{self, Ordering};
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Seek, SeekFrom};
 use std::iter::{repeat, Rev};
-use std::marker::PhantomData;
-use std::slice::ChunksMut;
-use std::{error, fmt, mem};
+use std::slice::ChunksExactMut;
+use std::{error, fmt};
 
-use byteorder::{LittleEndian, ReadBytesExt};
+use byteorder_lite::{LittleEndian, ReadBytesExt};
 
 use crate::color::ColorType;
 use crate::error::{
     DecodingError, ImageError, ImageResult, UnsupportedError, UnsupportedErrorKind,
 };
-use crate::image::{self, ImageDecoder, ImageDecoderRect, ImageFormat, Progress};
+use crate::io::free_functions::load_rect;
+use crate::io::ReadExt;
+use crate::{ImageDecoder, ImageDecoderRect, ImageFormat};
 
 const BITMAPCOREHEADER_SIZE: u32 = 12;
 const BITMAPINFOHEADER_SIZE: u32 = 40;
@@ -94,8 +96,8 @@ enum FormatFullBytes {
 }
 
 enum Chunker<'a> {
-    FromTop(ChunksMut<'a, u8>),
-    FromBottom(Rev<ChunksMut<'a, u8>>),
+    FromTop(ChunksExactMut<'a, u8>),
+    FromBottom(Rev<ChunksExactMut<'a, u8>>),
 }
 
 pub(crate) struct RowIterator<'a> {
@@ -167,38 +169,35 @@ impl fmt::Display for DecoderError {
             DecoderError::BitfieldMaskNonContiguous => f.write_str("Non-contiguous bitfield mask"),
             DecoderError::BitfieldMaskInvalid => f.write_str("Invalid bitfield mask"),
             DecoderError::BitfieldMaskMissing(bb) => {
-                f.write_fmt(format_args!("Missing {}-bit bitfield mask", bb))
+                f.write_fmt(format_args!("Missing {bb}-bit bitfield mask"))
             }
             DecoderError::BitfieldMasksMissing(bb) => {
-                f.write_fmt(format_args!("Missing {}-bit bitfield masks", bb))
+                f.write_fmt(format_args!("Missing {bb}-bit bitfield masks"))
             }
             DecoderError::BmpSignatureInvalid => f.write_str("BMP signature not found"),
             DecoderError::MoreThanOnePlane => f.write_str("More than one plane"),
             DecoderError::InvalidChannelWidth(tp, n) => {
-                f.write_fmt(format_args!("Invalid channel bit count for {}: {}", tp, n))
+                f.write_fmt(format_args!("Invalid channel bit count for {tp}: {n}"))
             }
-            DecoderError::NegativeWidth(w) => f.write_fmt(format_args!("Negative width ({})", w)),
+            DecoderError::NegativeWidth(w) => f.write_fmt(format_args!("Negative width ({w})")),
             DecoderError::ImageTooLarge(w, h) => f.write_fmt(format_args!(
-                "Image too large (one of ({}, {}) > soft limit of {})",
-                w, h, MAX_WIDTH_HEIGHT
+                "Image too large (one of ({w}, {h}) > soft limit of {MAX_WIDTH_HEIGHT})"
             )),
             DecoderError::InvalidHeight => f.write_str("Invalid height"),
             DecoderError::ImageTypeInvalidForTopDown(tp) => f.write_fmt(format_args!(
-                "Invalid image type {} for top-down image.",
-                tp
+                "Invalid image type {tp} for top-down image."
             )),
             DecoderError::ImageTypeUnknown(tp) => {
-                f.write_fmt(format_args!("Unknown image compression type {}", tp))
+                f.write_fmt(format_args!("Unknown image compression type {tp}"))
             }
             DecoderError::HeaderTooSmall(s) => {
-                f.write_fmt(format_args!("Bitmap header too small ({} bytes)", s))
+                f.write_fmt(format_args!("Bitmap header too small ({s} bytes)"))
             }
             DecoderError::PaletteSizeExceeded {
                 colors_used,
                 bit_count,
             } => f.write_fmt(format_args!(
-                "Palette size {} exceeds maximum size for BMP with bit count of {}",
-                colors_used, bit_count
+                "Palette size {colors_used} exceeds maximum size for BMP with bit count of {bit_count}"
             )),
         }
     }
@@ -245,8 +244,7 @@ fn check_for_overflow(width: i32, length: i32, channels: usize) -> ImageResult<(
             ImageError::Unsupported(UnsupportedError::from_format_and_kind(
                 ImageFormat::Bmp.into(),
                 UnsupportedErrorKind::GenericFeature(format!(
-                    "Image dimensions ({}x{} w/{} channels) are too large",
-                    width, length, channels
+                    "Image dimensions ({width}x{length} w/{channels} channels) are too large"
                 )),
             ))
         })
@@ -297,7 +295,7 @@ where
 }
 
 fn set_8bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
-    pixel_iter: &mut ChunksMut<u8>,
+    pixel_iter: &mut ChunksExactMut<u8>,
     palette: &[[u8; 3]],
     indices: T,
     n_pixels: usize,
@@ -316,7 +314,7 @@ fn set_8bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
 }
 
 fn set_4bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
-    pixel_iter: &mut ChunksMut<u8>,
+    pixel_iter: &mut ChunksExactMut<u8>,
     palette: &[[u8; 3]],
     indices: T,
     mut n_pixels: usize,
@@ -346,7 +344,7 @@ fn set_4bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
 
 #[rustfmt::skip]
 fn set_2bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
-    pixel_iter: &mut ChunksMut<u8>,
+    pixel_iter: &mut ChunksExactMut<u8>,
     palette: &[[u8; 3]],
     indices: T,
     mut n_pixels: usize,
@@ -377,7 +375,7 @@ fn set_2bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
 }
 
 fn set_1bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
-    pixel_iter: &mut ChunksMut<u8>,
+    pixel_iter: &mut ChunksExactMut<u8>,
     palette: &[[u8; 3]],
     indices: T,
 ) {
@@ -385,7 +383,7 @@ fn set_1bit_pixel_run<'a, T: Iterator<Item = &'a u8>>(
         let mut bit = 0x80;
         loop {
             if let Some(pixel) = pixel_iter.next() {
-                let rgb = palette[((idx & bit) != 0) as usize];
+                let rgb = palette[usize::from((idx & bit) != 0)];
                 pixel[0] = rgb[0];
                 pixel[1] = rgb[1];
                 pixel[2] = rgb[2];
@@ -436,7 +434,7 @@ impl Bitfield {
             4 => LOOKUP_TABLE_4_BIT_TO_8_BIT[(data & 0b00_1111) as usize],
             5 => LOOKUP_TABLE_5_BIT_TO_8_BIT[(data & 0b01_1111) as usize],
             6 => LOOKUP_TABLE_6_BIT_TO_8_BIT[(data & 0b11_1111) as usize],
-            7 => ((data & 0x7f) << 1 | (data & 0x7f) >> 6) as u8,
+            7 => (((data & 0x7f) << 1) | ((data & 0x7f) >> 6)) as u8,
             8 => (data & 0xff) as u8,
             _ => panic!(),
         }
@@ -502,7 +500,7 @@ enum RLEInsn {
     PixelRun(u8, u8),
 }
 
-impl<R: Read + Seek> BmpDecoder<R> {
+impl<R: BufRead + Seek> BmpDecoder<R> {
     fn new_decoder(reader: R) -> BmpDecoder<R> {
         BmpDecoder {
             reader,
@@ -534,7 +532,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
     }
 
     /// Create a new decoder that decodes from the stream ```r``` without first
-    /// reading a BITMAPFILEHEADER. This is useful for decoding the CF_DIB format
+    /// reading a BITMAPFILEHEADER. This is useful for decoding the `CF_DIB` format
     /// directly from the Windows clipboard.
     pub fn new_without_file_header(reader: R) -> ImageResult<BmpDecoder<R>> {
         let mut decoder = Self::new_decoder(reader);
@@ -582,7 +580,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
         Ok(())
     }
 
-    /// Read BITMAPCOREHEADER https://msdn.microsoft.com/en-us/library/vs/alm/dd183372(v=vs.85).aspx
+    /// Read BITMAPCOREHEADER <https://msdn.microsoft.com/en-us/library/vs/alm/dd183372(v=vs.85).aspx>
     ///
     /// returns Err if any of the values are invalid.
     fn read_bitmap_core_header(&mut self) -> ImageResult<()> {
@@ -614,7 +612,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
         Ok(())
     }
 
-    /// Read BITMAPINFOHEADER https://msdn.microsoft.com/en-us/library/vs/alm/dd183376(v=vs.85).aspx
+    /// Read BITMAPINFOHEADER <https://msdn.microsoft.com/en-us/library/vs/alm/dd183376(v=vs.85).aspx>
     /// or BITMAPV{2|3|4|5}HEADER.
     ///
     /// returns Err if any of the values are invalid.
@@ -631,7 +629,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
             return Err(DecoderError::ImageTooLarge(self.width, self.height).into());
         }
 
-        if self.height == i32::min_value() {
+        if self.height == i32::MIN {
             return Err(DecoderError::InvalidHeight.into());
         }
 
@@ -803,8 +801,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
                         UnsupportedError::from_format_and_kind(
                             ImageFormat::Bmp.into(),
                             UnsupportedErrorKind::GenericFeature(format!(
-                                "Unknown bitmap header type (size={})",
-                                bmp_header_size
+                                "Unknown bitmap header type (size={bmp_header_size})"
                             )),
                         ),
                     ))
@@ -822,19 +819,36 @@ impl<R: Read + Seek> BmpDecoder<R> {
                 | BMPHeaderType::V5 => {
                     self.read_bitmap_info_header()?;
                 }
+            }
+
+            let mut bitmask_bytes_offset = 0;
+            if self.image_type == ImageType::Bitfields16
+                || self.image_type == ImageType::Bitfields32
+            {
+                self.read_bitmasks()?;
+
+                // Per https://learn.microsoft.com/en-us/windows/win32/gdi/bitmap-header-types, bitmaps
+                // using the `BITMAPINFOHEADER`, `BITMAPV4HEADER`, or `BITMAPV5HEADER` structures with
+                // an image type of `BI_BITFIELD` contain RGB bitfield masks immediately after the header.
+                //
+                // `read_bitmasks` correctly reads these from earlier in the header itself but we must
+                // ensure the reader starts on the image data itself, not these extra mask bytes.
+                if matches!(
+                    self.bmp_header_type,
+                    BMPHeaderType::Info | BMPHeaderType::V4 | BMPHeaderType::V5
+                ) {
+                    // This is `size_of::<u32>() * 3` (a red, green, and blue mask), but with less noise.
+                    bitmask_bytes_offset = 12;
+                }
             };
 
-            match self.image_type {
-                ImageType::Bitfields16 | ImageType::Bitfields32 => self.read_bitmasks()?,
-                _ => {}
-            };
-
-            self.reader.seek(SeekFrom::Start(bmp_header_end))?;
+            self.reader
+                .seek(SeekFrom::Start(bmp_header_end + bitmask_bytes_offset))?;
 
             match self.image_type {
                 ImageType::Palette | ImageType::RLE4 | ImageType::RLE8 => self.read_palette()?,
                 _ => {}
-            };
+            }
 
             if self.no_file_header {
                 // Use the offset of the end of metadata instead of reading a BMP file header.
@@ -890,7 +904,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
         let max_length = MAX_PALETTE_SIZE * bytes_per_color;
 
         let length = palette_size * bytes_per_color;
-        let mut buf = Vec::with_capacity(max_length);
+        let mut buf = vec_try_with_capacity(max_length)?;
 
         // Resize and read the palette entries to the buffer.
         // We limit the buffer to at most 256 colours to avoid any oom issues as
@@ -942,11 +956,11 @@ impl<R: Read + Seek> BmpDecoder<R> {
         let stride = self.width as usize * self.num_channels();
         if self.top_down {
             RowIterator {
-                chunks: Chunker::FromTop(pixel_data.chunks_mut(stride)),
+                chunks: Chunker::FromTop(pixel_data.chunks_exact_mut(stride)),
             }
         } else {
             RowIterator {
-                chunks: Chunker::FromBottom(pixel_data.chunks_mut(stride).rev()),
+                chunks: Chunker::FromBottom(pixel_data.chunks_exact_mut(stride).rev()),
             }
         }
     }
@@ -978,7 +992,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
                 if skip_palette {
                     row.clone_from_slice(&indices[0..width]);
                 } else {
-                    let mut pixel_iter = row.chunks_mut(num_channels);
+                    let mut pixel_iter = row.chunks_exact_mut(num_channels);
                     match bit_count {
                         1 => {
                             set_1bit_pixel_run(&mut pixel_iter, palette, indices.iter());
@@ -993,7 +1007,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
                             set_8bit_pixel_run(&mut pixel_iter, palette, indices.iter(), width);
                         }
                         _ => panic!(),
-                    };
+                    }
                 }
                 Ok(())
             },
@@ -1150,7 +1164,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
         let mut row_iter = self.rows(buf);
 
         while let Some(row) = row_iter.next() {
-            let mut pixel_iter = row.chunks_mut(num_channels);
+            let mut pixel_iter = row.chunks_exact_mut(num_channels);
 
             let mut x = 0;
             loop {
@@ -1171,11 +1185,11 @@ impl<R: Read + Seek> BmpDecoder<R> {
                                 _ => {
                                     let mut length = op as usize;
                                     if self.image_type == ImageType::RLE4 {
-                                        length = (length + 1) / 2;
+                                        length = length.div_ceil(2);
                                     }
                                     length += length & 1;
-                                    let mut buffer = vec![0; length];
-                                    self.reader.read_exact(&mut buffer)?;
+                                    let mut buffer = Vec::new();
+                                    self.reader.read_exact_vec(&mut buffer, length)?;
                                     RLEInsn::Absolute(op, buffer)
                                 }
                             }
@@ -1218,7 +1232,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
                             pixel_iter = row_iter
                                 .next()
                                 .ok_or(DecoderError::CorruptRleData)?
-                                .chunks_mut(num_channels);
+                                .chunks_exact_mut(num_channels);
 
                             // Zero out the pixels up to the current point in the row.
                             for _ in 0..x {
@@ -1265,19 +1279,20 @@ impl<R: Read + Seek> BmpDecoder<R> {
                         x += length as usize;
                     }
                     RLEInsn::PixelRun(n_pixels, palette_index) => {
-                        // A pixel run isn't allowed to span rows, but we
-                        // simply continue on to the next row if we run
-                        // out of pixels to set.
                         match image_type {
                             ImageType::RLE8 => {
-                                if !set_8bit_pixel_run(
-                                    &mut pixel_iter,
-                                    p,
-                                    repeat(&palette_index),
-                                    n_pixels as usize,
-                                ) {
-                                    return Err(DecoderError::CorruptRleData.into());
-                                }
+                                // A pixel run isn't allowed to span rows.
+                                // imagemagick produces invalid images where n_pixels exceeds row length,
+                                // so we clamp n_pixels to the row length to display them properly:
+                                // https://github.com/image-rs/image/issues/2321
+                                //
+                                // This is like set_8bit_pixel_run() but doesn't fail when `n_pixels` is too large
+                                let repeat_pixel: [u8; 3] = p[palette_index as usize];
+                                (&mut pixel_iter).take(n_pixels as usize).for_each(|p| {
+                                    p[2] = repeat_pixel[2];
+                                    p[1] = repeat_pixel[1];
+                                    p[0] = repeat_pixel[0];
+                                });
                             }
                             ImageType::RLE4 => {
                                 if !set_4bit_pixel_run(
@@ -1329,25 +1344,7 @@ impl<R: Read + Seek> BmpDecoder<R> {
     }
 }
 
-/// Wrapper struct around a `Cursor<Vec<u8>>`
-pub struct BmpReader<R>(Cursor<Vec<u8>>, PhantomData<R>);
-impl<R> Read for BmpReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        if self.0.position() == 0 && buf.is_empty() {
-            mem::swap(buf, self.0.get_mut());
-            Ok(buf.len())
-        } else {
-            self.0.read_to_end(buf)
-        }
-    }
-}
-
-impl<'a, R: 'a + Read + Seek> ImageDecoder<'a> for BmpDecoder<R> {
-    type Reader = BmpReader<R>;
-
+impl<R: BufRead + Seek> ImageDecoder for BmpDecoder<R> {
     fn dimensions(&self) -> (u32, u32) {
         (self.width as u32, self.height as u32)
     }
@@ -1362,38 +1359,36 @@ impl<'a, R: 'a + Read + Seek> ImageDecoder<'a> for BmpDecoder<R> {
         }
     }
 
-    fn into_reader(self) -> ImageResult<Self::Reader> {
-        Ok(BmpReader(
-            Cursor::new(image::decoder_to_vec(self)?),
-            PhantomData,
-        ))
-    }
-
     fn read_image(mut self, buf: &mut [u8]) -> ImageResult<()> {
         assert_eq!(u64::try_from(buf.len()), Ok(self.total_bytes()));
         self.read_image_data(buf)
     }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+        (*self).read_image(buf)
+    }
 }
 
-impl<'a, R: 'a + Read + Seek> ImageDecoderRect<'a> for BmpDecoder<R> {
-    fn read_rect_with_progress<F: Fn(Progress)>(
+impl<R: BufRead + Seek> ImageDecoderRect for BmpDecoder<R> {
+    fn read_rect(
         &mut self,
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         buf: &mut [u8],
-        progress_callback: F,
+        row_pitch: usize,
     ) -> ImageResult<()> {
         let start = self.reader.stream_position()?;
-        image::load_rect(
+        load_rect(
             x,
             y,
             width,
             height,
             buf,
-            progress_callback,
+            row_pitch,
             self,
+            self.total_bytes() as usize,
             |_, _| Ok(()),
             |s, buf| s.read_image_data(buf),
         )?;
@@ -1404,6 +1399,8 @@ impl<'a, R: 'a + Read + Seek> ImageDecoderRect<'a> for BmpDecoder<R> {
 
 #[cfg(test)]
 mod test {
+    use std::io::{BufReader, Cursor};
+
     use super::*;
 
     #[test]
@@ -1412,9 +1409,9 @@ mod test {
             let bitfield = Bitfield { shift: 0, len };
             for i in 0..(1 << len) {
                 let read = bitfield.read(i);
-                let calc = (i as f64 / ((1 << len) - 1) as f64 * 255f64).round() as u8;
+                let calc = (f64::from(i) / f64::from((1 << len) - 1) * 255f64).round() as u8;
                 if read != calc {
-                    println!("len:{} i:{} read:{} calc:{}", len, i, read, calc);
+                    println!("len:{len} i:{i} read:{read} calc:{calc}");
                 }
                 assert_eq!(read, calc);
             }
@@ -1423,11 +1420,12 @@ mod test {
 
     #[test]
     fn read_rect() {
-        let f = std::fs::File::open("tests/images/bmp/images/Core_8_Bit.bmp").unwrap();
-        let mut decoder = super::BmpDecoder::new(f).unwrap();
+        let f =
+            BufReader::new(std::fs::File::open("tests/images/bmp/images/Core_8_Bit.bmp").unwrap());
+        let mut decoder = BmpDecoder::new(f).unwrap();
 
         let mut buf: Vec<u8> = vec![0; 8 * 8 * 3];
-        decoder.read_rect(0, 0, 8, 8, &mut buf).unwrap();
+        decoder.read_rect(0, 0, 8, 8, &mut buf, 8 * 3).unwrap();
     }
 
     #[test]

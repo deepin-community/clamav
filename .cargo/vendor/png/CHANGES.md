@@ -1,4 +1,107 @@
-## Unreleased
+## 0.18.0
+
+### API Breaking Changes
+
+* Removed deprecated `Info::encode` and `Encoder::set_srgb` methods.
+* Improved the compression settings API for encoding.
+* `Decoder` now requires a reader that implements `Seek` and `BufRead` traits.
+* Bump bitflags dependency to 2.0.
+* `StreamingDecoder::update` now takes a structured `UnfilterBuf` argument
+  instead of a direct reference to a vector. This allows in-place
+  decompression. There is a public constructor for `UnfilterBuf`.
+* The methods `Decoder::output_buffer_size` and `output_line_size` now return
+  `Option<usize>` to reflect that these calculations no longer overflow on some
+  targets where the required buffers can not be represented in the address
+  space. They return the mathematically correct size where possible.
+* The `Decoded` enum returned from `StreamingDecoder::update` was simplified to
+  no longer contains any chunk payload data. Instead, it now contains only
+  chunk events where every chunk that was started will eventually be ended by
+  `ChunkComplete`, `BadAncillaryChunk` or `SkippedAncillaryChunk`.
+* Ancillary chunks, i.e. those not critical to decoder interpretation of the
+  file, which fail to parse are now terminated with a `BadAncillaryChunk` event
+  but no longer returned a `DecodingError`. This includes text chunks as well
+  as many metadata chunks (except for `fcTL` that we deem crucial to the
+  parser's understanding of the image sequence in an APNG despite being
+  technically ancillary).
+
+### Additions
+
+* Added `Reader::read_row` method.
+* Add support for parsing eXIf chunk.
+* Treat most auxiliary chunk errors as benign.
+* Added `splat_interlaced_row`, which implements an alternative method for
+  merging Adam7 interlaced lines into the output buffer that is more suitable
+  for the presentation of progressive states of the buffer.
+* Added `Adam7Variant` documenting the various methods for applying interlaced
+  rows and to prepare an API to progressively read frames through `Decoder`.
+
+### Changes
+
+* The decoding of Adam7 interlaced data is now much faster.
+* The `acTL` chunk is now ignored when it is invalid, instead of producing
+  errors while reading or decoding the following APNG chunks.
+* The requirement of the `fcTL` chunk for the default image to match the IHDR's
+  indicate image size is now enforced.
+* More minor format errors in auxiliary chunks are now ignored by the decoder,
+  instead disregarding the malformed chunk.
+* Adam7 Interlacing on 32-bit targets now handles some cases correctly that
+  previously wrote some bytes to the wrong pixel indices due to overflows.
+
+## 0.17.16
+
+* Make gAMA and cHRM fallback optional for sRGB ([#547])
+* Pass through nightly feature to crc32fast crate to get SIMD crc32 on Aarch64 ([#545])
+* Fix bug in iCCP chunk encoding ([#458])
+* Deprecate Info::encode ([#550])
+
+[#545]: https://github.com/image-rs/image-png/pull/545
+[#458]: https://github.com/image-rs/image-png/pull/548
+[#550]: https://github.com/image-rs/image-png/pull/550
+[#547]: https://github.com/image-rs/image-png/pull/547
+
+## 0.17.15
+
+### Added
+
+* Add a public API to advance to the next frame in APNG decoder ([#518])
+* Add APIs to write ICC and EXIF chunks ([#526])
+* Add support for parsing the sBIT chunk ([#524])
+* Add support for parsing the bKGD chunk ([#538])
+* Add support for parsing the cICP chunk ([#529])
+* Add support for parsing mDCV and cLLI chunks ([#528], ([#543]))
+
+### Changed
+
+* Improve performance of Paeth filter during decoding ([#512], [#539])
+
+### Fixed
+
+* Avoid an infinite loop when retrying after a fatal error using `StreamingDecoder` ([#520])
+* Fixed chunk order in encoded files ([#526])
+
+[#495]: https://github.com/image-rs/image-png/pull/495
+[#496]: https://github.com/image-rs/image-png/pull/496
+[#512]: https://github.com/image-rs/image-png/pull/512
+[#518]: https://github.com/image-rs/image-png/pull/518
+[#520]: https://github.com/image-rs/image-png/pull/520
+[#524]: https://github.com/image-rs/image-png/pull/524
+[#526]: https://github.com/image-rs/image-png/pull/526
+[#528]: https://github.com/image-rs/image-png/pull/528
+[#529]: https://github.com/image-rs/image-png/pull/529
+[#538]: https://github.com/image-rs/image-png/pull/538
+[#539]: https://github.com/image-rs/image-png/pull/539
+[#543]: https://github.com/image-rs/image-png/pull/543
+
+## 0.17.14
+
+* Updated to miniz_oxide 0.8.0.
+* Added public API to consume interlaced rows one by one ([#495])
+* Improved support for resuming decoding after an `UnexpectedEof`, which lets you start parsing a file before it's fully received over the network ([#496])
+* Fixed some broken links in documentation, improved some documentation comments
+
+[#495]: https://github.com/image-rs/image-png/pull/495
+[#496]: https://github.com/image-rs/image-png/pull/496
+
 
 ## 0.17.13
 
@@ -19,7 +122,7 @@
 * Added `new_with_info` constructor for encoder.
 * Removed hard-coded memory limits.
 * No longer allow zero sized images.
-* Added `Reader::finish` to read all the auxillary chunks that comes after the
+* Added `Reader::finish` to read all the auxiliary chunks that comes after the
   image.
 
 ## 0.17.10

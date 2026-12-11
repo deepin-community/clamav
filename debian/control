@@ -7,13 +7,14 @@ Uploaders: Michael Meskes <meskes@debian.org>,
            Scott Kitterman <scott@kitterman.com>,
            Sebastian Andrzej Siewior <sebastian@breakpoint.cc>,
            Andreas Cadhalpun <Andreas.Cadhalpun@googlemail.com>
-Build-Depends: dpkg-dev (>= 1.22.5), automake,
+Build-Depends: dpkg-dev (>= 1.22.5), automake, dh-sequence-installsysusers,
                bindgen,
-               cargo,
+               cargo-web,
                check,
                cmake,
                debhelper-compat (= 12),
                dh-apparmor,
+               dh-exec,
                dh-strip-nondeterminism,
                doxygen,
                libbz2-dev,
@@ -25,15 +26,16 @@ Build-Depends: dpkg-dev (>= 1.22.5), automake,
                libncurses-dev,
                libpcre2-dev,
                libssl-dev,
-               libsystemd-dev [linux-any], systemd-dev,
+               libsystemd-dev [linux-any], systemd-dev [linux-any],
                libxml2-dev,
                perl:native,
                pkg-config,
                po-debconf,
                python3-pytest,
-               rust-gdb,
-               rustfmt,
-               systemd,
+               rust-web-gdb,
+               rustfmt-web,
+	       rustc-web,
+               systemd [linux-any],
                zlib1g-dev
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
@@ -44,7 +46,7 @@ Homepage: https://www.clamav.net/
 Package: clamav-base
 Architecture: all
 Multi-Arch: foreign
-Depends: adduser, logrotate, ucf, ${misc:Depends}
+Depends: logrotate, ucf, ${misc:Depends}
 Recommends: clamav
 Description: anti-virus utility for Unix - base package
  Clam AntiVirus is an anti-virus toolkit for Unix. The main purpose of

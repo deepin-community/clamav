@@ -4,13 +4,8 @@
 use std::convert::TryFrom;
 use std::fmt::Debug;
 use std::io::{Read, Seek};
-use rayon_core::{ThreadPool, ThreadPoolBuildError};
-
-use smallvec::alloc::sync::Arc;
-
 use crate::block::{BlockIndex, UncompressedBlock};
 use crate::block::chunk::{Chunk, TileCoordinates};
-use crate::compression::Compression;
 use crate::error::{Error, Result, u64_to_usize, UnitResult};
 use crate::io::{PeekRead, Tracking};
 use crate::meta::{MetaData, OffsetTables};
@@ -56,8 +51,7 @@ impl<R: Read + Seek> Reader<R> {
                 offset_tables.iter().map(|table| table.len()).sum()
             }
             else {
-                usize::try_from(MetaData::skip_offset_tables(&mut self.remaining_reader, &self.meta_data.headers)?)
-                    .expect("too large chunk count for this machine")
+                MetaData::skip_offset_tables(&mut self.remaining_reader, &self.meta_data.headers)?
             }
         };
 
@@ -133,8 +127,11 @@ fn validate_offset_tables(headers: &[Header], offset_tables: &OffsetTables, chun
 
     // check that each offset is within the bounds
     let end_byte = chunks_start_byte + max_pixel_bytes;
-    let is_invalid = offset_tables.iter().flatten().map(|&u64| u64_to_usize(u64))
-        .any(|chunk_start| chunk_start < chunks_start_byte || chunk_start > end_byte);
+    let is_invalid = offset_tables.iter().flatten().map(|&u64| u64_to_usize(u64, "chunk start"))
+        .any(|maybe_chunk_start| match maybe_chunk_start {
+            Ok(chunk_start) => chunk_start < chunks_start_byte || chunk_start > end_byte,
+            Err(_) => true
+        });
 
     if is_invalid { Err(Error::invalid("offset table")) }
     else { Ok(()) }
@@ -211,6 +208,7 @@ pub trait ChunksReader: Sized + Iterator<Item=Result<Chunk>> + ExactSizeIterator
         OnProgressChunksReader { chunks_reader: self, callback: on_progress, decoded_chunks: 0 }
     }
 
+    #[cfg(feature = "rayon")]
     /// Decompress all blocks in the file, using multiple cpu cores, and call the supplied closure for each block.
     /// The order of the blocks is not deterministic.
     /// You can also use `parallel_decompressor` to obtain an iterator instead.
@@ -234,6 +232,7 @@ pub trait ChunksReader: Sized + Iterator<Item=Result<Chunk>> + ExactSizeIterator
         Ok(())
     }
 
+    #[cfg(feature = "rayon")]
     /// Return an iterator that decompresses the chunks with multiple threads.
     /// The order of the blocks is not deterministic.
     /// Use `ParallelBlockDecompressor::new` if you want to use your own thread pool.
@@ -342,8 +341,7 @@ impl<R: Read + Seek> Iterator for FilteredChunksReader<R> {
         // read as many chunks as we have desired chunk offsets
         self.remaining_filtered_chunk_indices.next().map(|next_chunk_location|{
             self.remaining_bytes.skip_to( // no-op for seek at current position, uses skip_bytes for small amounts
-                                          usize::try_from(next_chunk_location)
-                                              .expect("too large chunk position for this machine")
+                  usize::try_from(next_chunk_location)?
             )?;
 
             let meta_data = &self.meta_data;
@@ -379,6 +377,7 @@ impl<R: ChunksReader> SequentialBlockDecompressor<R> {
     }
 }
 
+#[cfg(feature = "rayon")]
 /// Decompress the chunks in a file in parallel.
 /// The first call to `next` will fill the thread pool with jobs,
 /// starting to decompress the next few blocks.
@@ -387,17 +386,18 @@ impl<R: ChunksReader> SequentialBlockDecompressor<R> {
 #[derive(Debug)]
 pub struct ParallelBlockDecompressor<R: ChunksReader> {
     remaining_chunks: R,
-    sender: flume::Sender<Result<UncompressedBlock>>,
-    receiver: flume::Receiver<Result<UncompressedBlock>>,
+    sender: std::sync::mpsc::Sender<Result<UncompressedBlock>>,
+    receiver: std::sync::mpsc::Receiver<Result<UncompressedBlock>>,
     currently_decompressing_count: usize,
     max_threads: usize,
 
-    shared_meta_data_ref: Arc<MetaData>,
+    shared_meta_data_ref: std::sync::Arc<MetaData>,
     pedantic: bool,
 
-    pool: ThreadPool,
+    pool: rayon_core::ThreadPool,
 }
 
+#[cfg(feature = "rayon")]
 impl<R: ChunksReader> ParallelBlockDecompressor<R> {
 
     /// Create a new decompressor. Does not immediately spawn any tasks.
@@ -417,12 +417,15 @@ impl<R: ChunksReader> ParallelBlockDecompressor<R> {
     /// Returns the chunks if parallel decompression should not be used.
     pub fn new_with_thread_pool<CreatePool>(chunks: R, pedantic: bool, try_create_thread_pool: CreatePool)
         -> std::result::Result<Self, R>
-        where CreatePool: FnOnce() -> std::result::Result<ThreadPool, ThreadPoolBuildError>
+        where CreatePool: FnOnce() -> std::result::Result<rayon_core::ThreadPool, rayon_core::ThreadPoolBuildError>
     {
+        use crate::compression::Compression;
+
+        let is_entirely_uncompressed = chunks.meta_data().headers.iter()
+            .all(|head|head.compression == Compression::Uncompressed);
+
         // if no compression is used in the file, don't use a threadpool
-        if chunks.meta_data().headers.iter()
-            .all(|head|head.compression == Compression::Uncompressed)
-        {
+        if is_entirely_uncompressed {
             return Err(chunks);
         }
 
@@ -437,10 +440,10 @@ impl<R: ChunksReader> ParallelBlockDecompressor<R> {
 
         let max_threads = pool.current_num_threads().max(1).min(chunks.len()) + 2; // ca one block for each thread at all times
 
-        let (send, recv) = flume::unbounded(); // TODO bounded channel simplifies logic?
+        let (send, recv) = std::sync::mpsc::channel(); // TODO bounded channel simplifies logic?
 
         Ok(Self {
-            shared_meta_data_ref: Arc::new(chunks.meta_data().clone()),
+            shared_meta_data_ref: std::sync::Arc::new(chunks.meta_data().clone()),
             currently_decompressing_count: 0,
             remaining_chunks: chunks,
             sender: send,
@@ -511,7 +514,9 @@ impl<R: ChunksReader> Iterator for SequentialBlockDecompressor<R> {
     fn size_hint(&self) -> (usize, Option<usize>) { self.remaining_chunks_reader.size_hint() }
 }
 
+#[cfg(feature = "rayon")]
 impl<R: ChunksReader> ExactSizeIterator for ParallelBlockDecompressor<R> {}
+#[cfg(feature = "rayon")]
 impl<R: ChunksReader> Iterator for ParallelBlockDecompressor<R> {
     type Item = Result<UncompressedBlock>;
     fn next(&mut self) -> Option<Self::Item> { self.decompress_next_block() }

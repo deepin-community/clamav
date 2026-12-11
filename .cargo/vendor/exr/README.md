@@ -1,6 +1,6 @@
-[![Rust Docs](https://docs.rs/exr/badge.svg)](https://docs.rs/exr)
 [![Rust Crate](https://img.shields.io/crates/v/exr.svg)](https://crates.io/crates/exr)
-[![Rust Lang Version](https://img.shields.io/badge/rustc-1.61.0-lightgray.svg)](https://blog.rust-lang.org/2022/05/19/Rust-1.61.0.html)
+[![Crates.io MSRV](https://img.shields.io/crates/msrv/exr?label=minimum%20rust%20version)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field)
+[![Rust Docs](https://docs.rs/exr/badge.svg)](https://docs.rs/exr)
 [![Wasm Ready](https://img.shields.io/badge/wasm-supported-%236d0)](https://github.com/johannesvollmer/exrs/actions?query=branch%3Amaster)
 [![downloads](https://img.shields.io/crates/d/exr)](https://crates.io/crates/exr)
 [![Lines of Code](https://tokei.rs/b1/github/johannesvollmer/exrs?category=code)](https://tokei.rs)
@@ -68,7 +68,7 @@ __What we can do:__
     - [x] a full-fledged image data structure that can contain any exr image,
             can open any image with a single function call (`read_all_data_from_file`)
             without knowing anything about the file in advance
-    - [x] decompress and decompress image sections either
+    - [x] compress and decompress image sections either
             in parallel or with low memory overhead
     - [x] read and write progress callback
     - [x] write blocks streams, one after another
@@ -164,7 +164,7 @@ __What we can do:__
 Add this to your `Cargo.toml`:
 ```toml
 [dependencies]
-exr = "1.72.0"
+exr = "1.74.0"
 
 # also, optionally add this to your crate for smaller binary size
 # and better runtime performance
@@ -301,6 +301,10 @@ use `cargo test --package exr --test fuzz fuzz -- --exact --ignored`.
 To run all fast tests on an emulated system, use one of the following commands.
 Each command requires a running `docker` instance,
 and `cross-rs` to be installed on your machine (`cargo install cross`).
-- Mips (Big Endian) `cross test --target mips-unknown-linux-gnu --verbose`
+- Powerpc (Big Endian) `cross test --target powerpc-unknown-linux-gnu --verbose`
 
+You may also need to install the toolchain beforehand, using 
+`rustup toolchain add stable-x86_64-unknown-linux-gnu --profile minimal --force-non-host` 
+and `rustup target add powerpc-unknown-linux-gnu`.
+ 
 To benchmark the library, simply run `cargo bench`.

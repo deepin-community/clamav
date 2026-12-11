@@ -1,8 +1,9 @@
 //! Decoding of netpbm image formats (pbm, pgm, ppm and pam).
 //!
-//! The formats pbm, pgm and ppm are fully supported. The pam decoder recognizes the tuple types
-//! `BLACKANDWHITE`, `GRAYSCALE` and `RGB` and explicitly recognizes but rejects their `_ALPHA`
-//! variants for now as alpha color types are unsupported.
+//! The formats pbm, pgm and ppm are fully supported. Only the official subformats
+//! (`BLACKANDWHITE`, `GRAYSCALE`, `RGB`, `BLACKANDWHITE_ALPHA`, `GRAYSCALE_ALPHA`,
+//! and `RGB_ALPHA`) of pam are supported; custom tuple types have no clear
+//! interpretation as an image and will be rejected.
 use self::autobreak::AutoBreak;
 pub use self::decoder::PnmDecoder;
 pub use self::encoder::PnmEncoder;
@@ -20,11 +21,11 @@ mod header;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::ColorType;
-    use crate::image::ImageDecoder;
-    use byteorder::{ByteOrder, NativeEndian};
+    use crate::ExtendedColorType;
+    use crate::ImageDecoder as _;
+    use byteorder_lite::{ByteOrder, NativeEndian};
 
-    fn execute_roundtrip_default(buffer: &[u8], width: u32, height: u32, color: ColorType) {
+    fn execute_roundtrip_default(buffer: &[u8], width: u32, height: u32, color: ExtendedColorType) {
         let mut encoded_buffer = Vec::new();
 
         {
@@ -47,7 +48,7 @@ mod tests {
 
         assert_eq!(header.width(), width);
         assert_eq!(header.height(), height);
-        assert_eq!(loaded_color, color);
+        assert_eq!(ExtendedColorType::from(loaded_color), color);
         assert_eq!(loaded_image.as_slice(), buffer);
     }
 
@@ -55,7 +56,7 @@ mod tests {
         buffer: &[u8],
         width: u32,
         height: u32,
-        color: ColorType,
+        color: ExtendedColorType,
         subtype: PnmSubtype,
     ) {
         let mut encoded_buffer = Vec::new();
@@ -81,11 +82,11 @@ mod tests {
         assert_eq!(header.width(), width);
         assert_eq!(header.height(), height);
         assert_eq!(header.subtype(), subtype);
-        assert_eq!(loaded_color, color);
+        assert_eq!(ExtendedColorType::from(loaded_color), color);
         assert_eq!(loaded_image.as_slice(), buffer);
     }
 
-    fn execute_roundtrip_u16(buffer: &[u16], width: u32, height: u32, color: ColorType) {
+    fn execute_roundtrip_u16(buffer: &[u16], width: u32, height: u32, color: ExtendedColorType) {
         let mut encoded_buffer = Vec::new();
 
         {
@@ -111,7 +112,7 @@ mod tests {
 
         assert_eq!(header.width(), width);
         assert_eq!(header.height(), height);
-        assert_eq!(loaded_color, color);
+        assert_eq!(ExtendedColorType::from(loaded_color), color);
         assert_eq!(loaded_image, buffer_u8);
     }
 
@@ -125,20 +126,20 @@ mod tests {
             255, 0, 0, 0,
         ];
 
-        execute_roundtrip_default(&buf, 4, 4, ColorType::L8);
-        execute_roundtrip_with_subtype(&buf, 4, 4, ColorType::L8, PnmSubtype::ArbitraryMap);
+        execute_roundtrip_default(&buf, 4, 4, ExtendedColorType::L8);
+        execute_roundtrip_with_subtype(&buf, 4, 4, ExtendedColorType::L8, PnmSubtype::ArbitraryMap);
         execute_roundtrip_with_subtype(
             &buf,
             4,
             4,
-            ColorType::L8,
+            ExtendedColorType::L8,
             PnmSubtype::Graymap(SampleEncoding::Ascii),
         );
         execute_roundtrip_with_subtype(
             &buf,
             4,
             4,
-            ColorType::L8,
+            ExtendedColorType::L8,
             PnmSubtype::Graymap(SampleEncoding::Binary),
         );
     }
@@ -157,20 +158,26 @@ mod tests {
             255, 255, 255,
             255, 255, 255,
         ];
-        execute_roundtrip_default(&buf, 3, 3, ColorType::Rgb8);
-        execute_roundtrip_with_subtype(&buf, 3, 3, ColorType::Rgb8, PnmSubtype::ArbitraryMap);
+        execute_roundtrip_default(&buf, 3, 3, ExtendedColorType::Rgb8);
         execute_roundtrip_with_subtype(
             &buf,
             3,
             3,
-            ColorType::Rgb8,
+            ExtendedColorType::Rgb8,
+            PnmSubtype::ArbitraryMap,
+        );
+        execute_roundtrip_with_subtype(
+            &buf,
+            3,
+            3,
+            ExtendedColorType::Rgb8,
             PnmSubtype::Pixmap(SampleEncoding::Binary),
         );
         execute_roundtrip_with_subtype(
             &buf,
             3,
             3,
-            ColorType::Rgb8,
+            ExtendedColorType::Rgb8,
             PnmSubtype::Pixmap(SampleEncoding::Ascii),
         );
     }
@@ -179,6 +186,6 @@ mod tests {
     fn roundtrip_u16() {
         let buf: [u16; 6] = [0, 1, 0xFFFF, 0x1234, 0x3412, 0xBEAF];
 
-        execute_roundtrip_u16(&buf, 6, 1, ColorType::L16);
+        execute_roundtrip_u16(&buf, 6, 1, ExtendedColorType::L16);
     }
 }

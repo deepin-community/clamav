@@ -10,9 +10,10 @@
 //! use image::codecs::gif::{GifDecoder, GifEncoder};
 //! use image::{ImageDecoder, AnimationDecoder};
 //! use std::fs::File;
+//! use std::io::BufReader;
 //! # fn main() -> std::io::Result<()> {
 //! // Decode a gif into frames
-//! let file_in = File::open("foo.gif")?;
+//! let file_in = BufReader::new(File::open("foo.gif")?);
 //! let mut decoder = GifDecoder::new(file_in).unwrap();
 //! let frames = decoder.into_frames();
 //! let frames = frames.collect_frames().expect("error decoding gif");
@@ -26,7 +27,7 @@
 //! ```
 #![allow(clippy::while_let_loop)]
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufRead, Cursor, Read, Seek, Write};
 use std::marker::PhantomData;
 use std::mem;
 
@@ -35,16 +36,15 @@ use gif::{DisposalMethod, Frame};
 
 use crate::animation::{self, Ratio};
 use crate::color::{ColorType, Rgba};
-use crate::error::LimitError;
-use crate::error::LimitErrorKind;
 use crate::error::{
-    DecodingError, EncodingError, ImageError, ImageResult, ParameterError, ParameterErrorKind,
-    UnsupportedError, UnsupportedErrorKind,
+    DecodingError, EncodingError, ImageError, ImageResult, LimitError, LimitErrorKind,
+    ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
 };
-use crate::image::{self, AnimationDecoder, ImageDecoder, ImageFormat};
-use crate::io::Limits;
 use crate::traits::Pixel;
-use crate::ImageBuffer;
+use crate::{
+    AnimationDecoder, ExtendedColorType, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat,
+    Limits,
+};
 
 /// GIF decoder
 pub struct GifDecoder<R: Read> {
@@ -63,24 +63,18 @@ impl<R: Read> GifDecoder<R> {
             limits: Limits::no_limits(),
         })
     }
-
-    /// Creates a new decoder that decodes the input steam `r`, using limits `limits`
-    #[deprecated(since = "0.24.8", note = "Use `new` followed by `set_limits` instead")]
-    pub fn with_limits(r: R, limits: Limits) -> ImageResult<GifDecoder<R>> {
-        let mut decoder = Self::new(r)?;
-        // call `.set_limits()` instead of just setting the field directly
-        // so that we raise an error in case they are exceeded
-        decoder.set_limits(limits)?;
-        Ok(decoder)
-    }
 }
 
 /// Wrapper struct around a `Cursor<Vec<u8>>`
+#[allow(dead_code)]
+#[deprecated]
 pub struct GifReader<R>(Cursor<Vec<u8>>, PhantomData<R>);
+#[allow(deprecated)]
 impl<R> Read for GifReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
     }
+
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         if self.0.position() == 0 && buf.is_empty() {
             mem::swap(buf, self.0.get_mut());
@@ -91,9 +85,7 @@ impl<R> Read for GifReader<R> {
     }
 }
 
-impl<'a, R: 'a + Read> ImageDecoder<'a> for GifDecoder<R> {
-    type Reader = GifReader<R>;
-
+impl<R: BufRead + Seek> ImageDecoder for GifDecoder<R> {
     fn dimensions(&self) -> (u32, u32) {
         (
             u32::from(self.reader.width()),
@@ -105,15 +97,8 @@ impl<'a, R: 'a + Read> ImageDecoder<'a> for GifDecoder<R> {
         ColorType::Rgba8
     }
 
-    fn into_reader(self) -> ImageResult<Self::Reader> {
-        Ok(GifReader(
-            Cursor::new(image::decoder_to_vec(self)?),
-            PhantomData,
-        ))
-    }
-
     fn set_limits(&mut self, limits: Limits) -> ImageResult<()> {
-        limits.check_support(&crate::io::LimitSupport::default())?;
+        limits.check_support(&crate::LimitSupport::default())?;
 
         let (width, height) = self.dimensions();
         limits.check_dimensions(width, height)?;
@@ -143,7 +128,7 @@ impl<'a, R: 'a + Read> ImageDecoder<'a> for GifDecoder<R> {
 
         if frame.left == 0
             && frame.width == width
-            && (frame.top as u64 + frame.height as u64 <= height as u64)
+            && (u64::from(frame.top) + u64::from(frame.height) <= u64::from(height))
         {
             // If the frame matches the logical screen, or, as a more general case,
             // fits into it and touches its left and right borders, then
@@ -228,6 +213,20 @@ impl<'a, R: 'a + Read> ImageDecoder<'a> for GifDecoder<R> {
 
         Ok(())
     }
+
+    fn icc_profile(&mut self) -> ImageResult<Option<Vec<u8>>> {
+        // Similar to XMP metadata
+        Ok(self.reader.icc_profile().map(Vec::from))
+    }
+
+    fn xmp_metadata(&mut self) -> ImageResult<Option<Vec<u8>>> {
+        // XMP metadata must be part of the header which is read with `read_info`.
+        Ok(self.reader.xmp_metadata().map(Vec::from))
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+        (*self).read_image(buf)
+    }
 }
 
 struct GifFrameIterator<R: Read> {
@@ -238,9 +237,12 @@ struct GifFrameIterator<R: Read> {
 
     non_disposed_frame: Option<ImageBuffer<Rgba<u8>, Vec<u8>>>,
     limits: Limits,
+    // `is_end` is used to indicate whether the iterator has reached the end of the frames.
+    // Or encounter any un-recoverable error.
+    is_end: bool,
 }
 
-impl<R: Read> GifFrameIterator<R> {
+impl<R: BufRead + Seek> GifFrameIterator<R> {
     fn new(decoder: GifDecoder<R>) -> GifFrameIterator<R> {
         let (width, height) = decoder.dimensions();
         let limits = decoder.limits.clone();
@@ -253,6 +255,7 @@ impl<R: Read> GifFrameIterator<R> {
             height,
             non_disposed_frame: None,
             limits,
+            is_end: false,
         }
     }
 }
@@ -261,6 +264,10 @@ impl<R: Read> Iterator for GifFrameIterator<R> {
     type Item = ImageResult<animation::Frame>;
 
     fn next(&mut self) -> Option<ImageResult<animation::Frame>> {
+        if self.is_end {
+            return None;
+        }
+
         // The iterator always produces RGBA8 images
         const COLOR_TYPE: ColorType = ColorType::Rgba8;
 
@@ -294,7 +301,18 @@ impl<R: Read> Iterator for GifFrameIterator<R> {
                     return None;
                 }
             }
-            Err(err) => return Some(Err(ImageError::from_decoding(err))),
+            Err(err) => match err {
+                gif::DecodingError::Io(ref e) => {
+                    if e.kind() == io::ErrorKind::UnexpectedEof {
+                        // end of file reached, no more frames
+                        self.is_end = true;
+                    }
+                    return Some(Err(ImageError::from_decoding(err)));
+                }
+                _ => {
+                    return Some(Err(ImageError::from_decoding(err)));
+                }
+            },
         };
 
         // All allocations we do from now on will be freed at the end of this function.
@@ -318,19 +336,16 @@ impl<R: Read> Iterator for GifFrameIterator<R> {
         // correct storage requirement if the result does not fit in `usize`.
         // on the other hand, `ImageBuffer::from_raw` detects overflow and
         // reports by returning `None`.
-        let mut frame_buffer = match ImageBuffer::from_raw(frame.width, frame.height, vec) {
-            Some(frame_buffer) => frame_buffer,
-            None => {
-                return Some(Err(ImageError::Unsupported(
-                    UnsupportedError::from_format_and_kind(
-                        ImageFormat::Gif.into(),
-                        UnsupportedErrorKind::GenericFeature(format!(
-                            "Image dimensions ({}, {}) are too large",
-                            frame.width, frame.height
-                        )),
-                    ),
-                )))
-            }
+        let Some(mut frame_buffer) = ImageBuffer::from_raw(frame.width, frame.height, vec) else {
+            return Some(Err(ImageError::Unsupported(
+                UnsupportedError::from_format_and_kind(
+                    ImageFormat::Gif.into(),
+                    UnsupportedErrorKind::GenericFeature(format!(
+                        "Image dimensions ({}, {}) are too large",
+                        frame.width, frame.height
+                    )),
+                ),
+            )));
         };
 
         // blend the current frame with the non-disposed frame, then update
@@ -406,7 +421,7 @@ impl<R: Read> Iterator for GifFrameIterator<R> {
     }
 }
 
-impl<'a, R: Read + 'a> AnimationDecoder<'a> for GifDecoder<R> {
+impl<'a, R: BufRead + Seek + 'a> AnimationDecoder<'a> for GifDecoder<R> {
     fn into_frames(self) -> animation::Frames<'a> {
         animation::Frames::new(Box::new(GifFrameIterator::new(self)))
     }
@@ -445,9 +460,9 @@ pub enum Repeat {
 }
 
 impl Repeat {
-    pub(crate) fn to_gif_enum(&self) -> gif::Repeat {
+    pub(crate) fn to_gif_enum(self) -> gif::Repeat {
         match self {
-            Repeat::Finite(n) => gif::Repeat::Finite(*n),
+            Repeat::Finite(n) => gif::Repeat::Finite(n),
             Repeat::Infinite => gif::Repeat::Infinite,
         }
     }
@@ -500,18 +515,23 @@ impl<W: Write> GifEncoder<W> {
         data: &[u8],
         width: u32,
         height: u32,
-        color: ColorType,
+        color: ExtendedColorType,
     ) -> ImageResult<()> {
         let (width, height) = self.gif_dimensions(width, height)?;
         match color {
-            ColorType::Rgb8 => self.encode_gif(Frame::from_rgb(width, height, data)),
-            ColorType::Rgba8 => {
-                self.encode_gif(Frame::from_rgba(width, height, &mut data.to_owned()))
+            ExtendedColorType::Rgb8 => {
+                self.encode_gif(Frame::from_rgb_speed(width, height, data, self.speed))
             }
+            ExtendedColorType::Rgba8 => self.encode_gif(Frame::from_rgba_speed(
+                width,
+                height,
+                &mut data.to_owned(),
+                self.speed,
+            )),
             _ => Err(ImageError::Unsupported(
                 UnsupportedError::from_format_and_kind(
                     ImageFormat::Gif.into(),
-                    UnsupportedErrorKind::Color(color.into()),
+                    UnsupportedErrorKind::Color(color),
                 ),
             )),
         }
@@ -564,7 +584,7 @@ impl<W: Write> GifEncoder<W> {
         // would require a new special cased variant in ParameterErrorKind which most
         // likely couldn't be reused for other cases. This isn't a bad trade-off given
         // that the current algorithm is already lossy.
-        frame.delay = (frame_delay / 10).try_into().unwrap_or(std::u16::MAX);
+        frame.delay = (frame_delay / 10).try_into().unwrap_or(u16::MAX);
 
         Ok(frame)
     }
@@ -598,14 +618,25 @@ impl<W: Write> GifEncoder<W> {
                     .map_err(ImageError::from_encoding)?;
             }
             self.gif_encoder = Some(encoder);
-            gif_encoder = self.gif_encoder.as_mut().unwrap()
+            gif_encoder = self.gif_encoder.as_mut().unwrap();
         }
 
-        frame.dispose = gif::DisposalMethod::Background;
+        frame.dispose = DisposalMethod::Background;
 
         gif_encoder
             .write_frame(&frame)
             .map_err(ImageError::from_encoding)
+    }
+}
+impl<W: Write> ImageEncoder for GifEncoder<W> {
+    fn write_image(
+        mut self,
+        buf: &[u8],
+        width: u32,
+        height: u32,
+        color_type: ExtendedColorType,
+    ) -> ImageResult<()> {
+        self.encode(buf, width, height, color_type)
     }
 }
 
@@ -613,20 +644,16 @@ impl ImageError {
     fn from_decoding(err: gif::DecodingError) -> ImageError {
         use gif::DecodingError::*;
         match err {
-            err @ Format(_) => {
-                ImageError::Decoding(DecodingError::new(ImageFormat::Gif.into(), err))
-            }
             Io(io_err) => ImageError::IoError(io_err),
+            other => ImageError::Decoding(DecodingError::new(ImageFormat::Gif.into(), other)),
         }
     }
 
     fn from_encoding(err: gif::EncodingError) -> ImageError {
         use gif::EncodingError::*;
         match err {
-            err @ Format(_) => {
-                ImageError::Encoding(EncodingError::new(ImageFormat::Gif.into(), err))
-            }
             Io(io_err) => ImageError::IoError(io_err),
+            other => ImageError::Encoding(EncodingError::new(ImageFormat::Gif.into(), other)),
         }
     }
 }

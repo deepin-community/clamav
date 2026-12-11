@@ -19,6 +19,7 @@
 
   @{PROC}/filesystems r,
   @{PROC}/[0-9]*/status r,
+  @{PROC}/[0-9]*/mountinfo r,
 
   /etc/clamav/clamd.conf r,
 
@@ -40,8 +41,6 @@
 
   /var/spool/p3scan/children/** r,
 
-  /var/spool/havp/** r,
-
   # For amavisd-new integration
   /var/lib/amavis/tmp/** r,
   
@@ -51,6 +50,8 @@
 
   # For use with exim
   /var/spool/exim4/** r,
+
+  /sys/fs/cgroup/system.slice/cpu.max r,
 
   # Allow home dir to be scanned
   @{HOME}/ r,

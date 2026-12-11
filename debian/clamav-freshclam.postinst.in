@@ -38,6 +38,23 @@ DO_RUN_AS_EVALUATION=0
 case "$1" in
   configure)
 
+  # Install Apparmor profile before starting the daemon
+  APP_PROFILE="/etc/apparmor.d/usr.bin.freshclam"
+  if [ -f "$APP_PROFILE" ]; then
+      # Add the local/ include
+      LOCAL_APP_PROFILE="/etc/apparmor.d/local/usr.bin.freshclam"
+
+      test -e "$LOCAL_APP_PROFILE" || {
+          mkdir -p `dirname "$LOCAL_APP_PROFILE"`
+          install --mode 644 /dev/null "$LOCAL_APP_PROFILE"
+      }
+
+      # Reload the profile, including any abstraction updates
+      if aa-enabled --quiet 2>/dev/null; then
+          apparmor_parser -r -T -W "$APP_PROFILE" || true
+      fi
+  fi
+
   # Configure the hardcoded stuff
   dbowner=clamav
   udlogfile="$FRESHCLAMLOGFILE"

@@ -11,6 +11,7 @@ pub struct Frames<'a> {
 
 impl<'a> Frames<'a> {
     /// Creates a new `Frames` from an implementation specific iterator.
+    #[must_use]
     pub fn new(iterator: Box<dyn Iterator<Item = ImageResult<Frame>> + 'a>) -> Self {
         Frames { iterator }
     }
@@ -25,15 +26,15 @@ impl<'a> Frames<'a> {
     }
 }
 
-impl<'a> Iterator for Frames<'a> {
+impl Iterator for Frames<'_> {
     type Item = ImageResult<Frame>;
+
     fn next(&mut self) -> Option<ImageResult<Frame>> {
         self.iterator.next()
     }
 }
 
 /// A single animation frame
-#[derive(Clone)]
 pub struct Frame {
     /// Delay between the frames in milliseconds
     delay: Delay,
@@ -44,7 +45,38 @@ pub struct Frame {
     buffer: RgbaImage,
 }
 
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Self {
+            delay: self.delay,
+            left: self.left,
+            top: self.top,
+            buffer: self.buffer.clone(),
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.delay = source.delay;
+        self.left = source.left;
+        self.top = source.top;
+        self.buffer.clone_from(&source.buffer);
+    }
+}
+
 /// The delay of a frame relative to the previous one.
+///
+/// The ratio is reduced on construction which means equality comparisons is reliable even when
+/// mixing different bases. Note however that there is an upper limit to the delays that can be
+/// represented exactly when using [`Self::from_saturating_duration`] which depends on the
+/// granularity of the interval.
+///
+/// ```
+/// use image::Delay;
+/// let delay_10ms = Delay::from_numer_denom_ms(10, 1);
+/// let delay_10000us = Delay::from_numer_denom_ms(10_000, 1_000);
+///
+/// assert_eq!(delay_10ms, delay_10000us);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
 pub struct Delay {
     ratio: Ratio,
@@ -52,6 +84,7 @@ pub struct Delay {
 
 impl Frame {
     /// Constructs a new frame without any delay.
+    #[must_use]
     pub fn new(buffer: RgbaImage) -> Frame {
         Frame {
             delay: Delay::from_ratio(Ratio { numer: 0, denom: 1 }),
@@ -62,6 +95,7 @@ impl Frame {
     }
 
     /// Constructs a new frame
+    #[must_use]
     pub fn from_parts(buffer: RgbaImage, left: u32, top: u32, delay: Delay) -> Frame {
         Frame {
             delay,
@@ -72,11 +106,13 @@ impl Frame {
     }
 
     /// Delay of this frame
+    #[must_use]
     pub fn delay(&self) -> Delay {
         self.delay
     }
 
     /// Returns the image buffer
+    #[must_use]
     pub fn buffer(&self) -> &RgbaImage {
         &self.buffer
     }
@@ -87,16 +123,19 @@ impl Frame {
     }
 
     /// Returns the image buffer
+    #[must_use]
     pub fn into_buffer(self) -> RgbaImage {
         self.buffer
     }
 
     /// Returns the x offset
+    #[must_use]
     pub fn left(&self) -> u32 {
         self.left
     }
 
     /// Returns the y offset
+    #[must_use]
     pub fn top(&self) -> u32 {
         self.top
     }
@@ -111,6 +150,7 @@ impl Delay {
     /// use image::Delay;
     /// let delay_10ms = Delay::from_numer_denom_ms(10, 1);
     /// ```
+    #[must_use]
     pub fn from_numer_denom_ms(numerator: u32, denominator: u32) -> Self {
         Delay {
             ratio: Ratio::new(numerator, denominator),
@@ -131,6 +171,7 @@ impl Delay {
     /// let duration = Duration::from_millis(20);
     /// let delay = Delay::from_saturating_duration(duration);
     /// ```
+    #[must_use]
     pub fn from_saturating_duration(duration: Duration) -> Self {
         // A few notes: The largest number we can represent as a ratio is u32::MAX but we can
         // sometimes represent much smaller numbers.
@@ -140,7 +181,7 @@ impl Delay {
         // > `0 < b <= (u32::MAX + 1)/(millis + 1)`
         // Corollary: millis <= u32::MAX
 
-        const MILLIS_BOUND: u128 = u32::max_value() as u128;
+        const MILLIS_BOUND: u128 = u32::MAX as u128;
 
         let millis = duration.as_millis().min(MILLIS_BOUND);
         let submillis = (duration.as_nanos() % 1_000_000) as u32;
@@ -160,6 +201,7 @@ impl Delay {
     ///
     /// This is guaranteed to be an exact conversion if the `Delay` was previously created with the
     /// `from_numer_denom_ms` constructor.
+    #[must_use]
     pub fn numer_denom_ms(self) -> (u32, u32) {
         (self.ratio.numer, self.ratio.denom)
     }
@@ -275,6 +317,14 @@ impl From<Delay> for Duration {
     }
 }
 
+#[inline]
+const fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a.rem_euclid(b));
+    }
+    a
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Ratio {
     numer: u32,
@@ -285,14 +335,15 @@ impl Ratio {
     #[inline]
     pub(crate) fn new(numerator: u32, denominator: u32) -> Self {
         assert_ne!(denominator, 0);
+        let divisor = gcd(numerator, denominator);
         Self {
-            numer: numerator,
-            denom: denominator,
+            numer: numerator / divisor,
+            denom: denominator / divisor,
         }
     }
 
     #[inline]
-    pub(crate) fn to_integer(&self) -> u32 {
+    pub(crate) fn to_integer(self) -> u32 {
         self.numer / self.denom
     }
 }
@@ -328,7 +379,7 @@ impl Ord for Ratio {
         // We cast the types from `u32` to `u64` in order
         // to not overflow the multiplications.
 
-        (a as u64 * d as u64).cmp(&(c as u64 * b as u64))
+        (u64::from(a) * u64::from(d)).cmp(&(u64::from(c) * u64::from(b)))
     }
 }
 

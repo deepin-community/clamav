@@ -12,6 +12,7 @@
 #export ACLOCAL = aclocal
 include /usr/share/dpkg/pkg-info.mk
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+export DH_ALWAYS_EXCLUDE = *.orig
 
 # This is needed to work around arch-specific quirks in the test suite.
 DEB_HOST_ARCH ?= $(shell dpkg-architecture -qDEB_HOST_ARCH)
@@ -37,7 +38,7 @@ LDFLAGS  := $(shell dpkg-buildflags --get LDFLAGS) -Wl,--as-needed
 # Enable debug code, if nostrip was given.
 ifeq (,$(findstring nostrip,$(DEB_BUILD_OPTIONS)))
 	INSTALL_PROGRAM += -s
-	DEBUG_OPTS =
+	DEBUG_OPTS = -DCMAKE_BUILD_TYPE=RelWithDebInfo
 else
 	DEBUG_OPTS = -DCMAKE_BUILD_TYPE=Debug
 endif
@@ -80,7 +81,7 @@ override_dh_auto_configure:
 	  fi;\
 	done; \
 	# Check for library features which may have been upgraded.
-	if ! grep -q "CL_FLEVEL 213" libclamav/others.h ; then \
+	if ! grep -q "CL_FLEVEL 216" libclamav/others.h ; then \
 		echo "cl_retflevel needs boosting in symbol file"; \
 		touch debian/exit; \
 	fi;
@@ -103,7 +104,6 @@ override_dh_auto_clean:
 	# Update .po files for debconf.
 	debconf-updatepo
 	dh_auto_clean
-	rm -f debian/clamav-daemon.install.$(DEB_HOST_ARCH_OS) debian/clamav-daemon.manpages.$(DEB_HOST_ARCH_OS)
 	rm -rf unit_tests/clamscan/__pycache__
 	rm -rf unit_tests/__pycache__
 	rm -rf unit_tests/.pytest_cache
@@ -144,16 +144,13 @@ override_dh_auto_test-indep:
 override_dh_auto_install-indep:
 
 override_dh_install:
-# clamonacc is only built on linux architectures
-ifneq (linux, $(DEB_HOST_ARCH_OS))
-	grep -v 'clamonacc' debian/clamav-daemon.install > debian/clamav-daemon.install.$(DEB_HOST_ARCH_OS)
-	grep -v 'clamonacc' debian/clamav-daemon.manpages > debian/clamav-daemon.manpages.$(DEB_HOST_ARCH_OS)
-endif
 	dh_install
-	dh_apparmor -pclamav-freshclam --profile-name=usr.bin.freshclam
+	# freshclam's Apparmor profile is deployed in the custom postinst script
 	dh_apparmor -pclamav-daemon --profile-name=usr.sbin.clamd
 
 override_dh_installinit:
+	# TODO: drop after moving to compat 13
+	dh_installtmpfiles
 	dh_installinit -pclamav-daemon
 	# Don't change the postinst/postrm scripts for clamav-freshclam, as they need non-standard code.
 	dh_installinit -pclamav-freshclam --noscripts
@@ -163,8 +160,8 @@ override_dh_installinit:
 override_dh_compress:
 	dh_compress -Xexamples
 
+ifeq (linux, $(DEB_HOST_ARCH_OS))
 override_dh_installsystemd:
-ifneq (linux, $(DEB_HOST_ARCH_OS))
-	dh_installsystemd --name clamav-clamonacc --no-enable --no-start
+	dh_installsystemd -pclamav-daemon clamav-clamonacc.service --no-enable --no-start
+	dh_installsystemd --remaining-packages
 endif
-	dh_installsystemd --name clamav-daemon

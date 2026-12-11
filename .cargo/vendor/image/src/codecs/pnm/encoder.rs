@@ -1,20 +1,21 @@
 //! Encoding of PNM Images
+use crate::utils::vec_try_with_capacity;
 use std::fmt;
 use std::io;
-
 use std::io::Write;
 
 use super::AutoBreak;
 use super::{ArbitraryHeader, ArbitraryTuplType, BitmapHeader, GraymapHeader, PixmapHeader};
 use super::{HeaderRecord, PnmHeader, PnmSubtype, SampleEncoding};
-use crate::color::{ColorType, ExtendedColorType};
+
+use crate::color::ExtendedColorType;
 use crate::error::{
     ImageError, ImageResult, ParameterError, ParameterErrorKind, UnsupportedError,
     UnsupportedErrorKind,
 };
-use crate::image::{ImageEncoder, ImageFormat};
+use crate::{ImageEncoder, ImageFormat};
 
-use byteorder::{BigEndian, WriteBytesExt};
+use byteorder_lite::{BigEndian, WriteBytesExt};
 
 enum HeaderStrategy {
     Dynamic,
@@ -79,7 +80,7 @@ enum TupleEncoding<'a> {
 }
 
 impl<W: Write> PnmEncoder<W> {
-    /// Create new PnmEncoder from the `writer`.
+    /// Create new `PnmEncoder` from the `writer`.
     ///
     /// The encoded images will have some `pnm` format. If more control over the image type is
     /// required, use either one of `with_subtype` or `with_header`. For more information on the
@@ -135,7 +136,12 @@ impl<W: Write> PnmEncoder<W> {
         }
     }
 
-    /// Encode an image whose samples are represented as `u8`.
+    /// Encode an image whose samples are represented as a sequence of `u8` or `u16` data.
+    ///
+    /// If `image` is a slice of `u8`, the samples will be interpreted based on the chosen `color` option.
+    /// Color types of 16-bit precision means that the bytes are reinterpreted as 16-bit samples,
+    /// otherwise they are treated as 8-bit samples.
+    /// If `image` is a slice of `u16`, the samples will be interpreted as 16-bit samples directly.
     ///
     /// Some `pnm` subtypes are incompatible with some color options, a chosen header most
     /// certainly with any deviation from the original decoded image.
@@ -144,27 +150,65 @@ impl<W: Write> PnmEncoder<W> {
         image: S,
         width: u32,
         height: u32,
-        color: ColorType,
+        color: ExtendedColorType,
     ) -> ImageResult<()>
     where
         S: Into<FlatSamples<'s>>,
     {
         let image = image.into();
+
+        // adapt samples so that they are aligned even in 16-bit samples,
+        // required due to the narrowing of the image buffer to &[u8]
+        // on dynamic image writing
+        let image = match (image, color) {
+            (
+                FlatSamples::U8(samples),
+                ExtendedColorType::L16
+                | ExtendedColorType::La16
+                | ExtendedColorType::Rgb16
+                | ExtendedColorType::Rgba16,
+            ) => {
+                match bytemuck::try_cast_slice(samples) {
+                    // proceed with aligned 16-bit samples
+                    Ok(samples) => FlatSamples::U16(samples),
+                    Err(_e) => {
+                        // reallocation is required
+                        let new_samples: Vec<u16> = samples
+                            .chunks(2)
+                            .map(|chunk| u16::from_ne_bytes([chunk[0], chunk[1]]))
+                            .collect();
+
+                        let image = FlatSamples::U16(&new_samples);
+
+                        // make a separate encoding path,
+                        // because the image buffer lifetime has changed
+                        return self.encode_impl(image, width, height, color);
+                    }
+                }
+            }
+            // should not be necessary for any other case
+            _ => image,
+        };
+
+        self.encode_impl(image, width, height, color)
+    }
+
+    /// Encode an image whose samples are already interpreted correctly.
+    fn encode_impl(
+        &mut self,
+        samples: FlatSamples<'_>,
+        width: u32,
+        height: u32,
+        color: ExtendedColorType,
+    ) -> ImageResult<()> {
         match self.header {
-            HeaderStrategy::Dynamic => {
-                self.write_dynamic_header(image, width, height, color.into())
-            }
+            HeaderStrategy::Dynamic => self.write_dynamic_header(samples, width, height, color),
             HeaderStrategy::Subtype(subtype) => {
-                self.write_subtyped_header(subtype, image, width, height, color.into())
+                self.write_subtyped_header(subtype, samples, width, height, color)
             }
-            HeaderStrategy::Chosen(ref header) => Self::write_with_header(
-                &mut self.writer,
-                header,
-                image,
-                width,
-                height,
-                color.into(),
-            ),
+            HeaderStrategy::Chosen(ref header) => {
+                Self::write_with_header(&mut self.writer, header, samples, width, height, color)
+            }
         }
     }
 
@@ -245,21 +289,23 @@ impl<W: Write> PnmEncoder<W> {
                 }),
                 encoded: None,
             },
-            (PnmSubtype::Bitmap(encoding), ExtendedColorType::L8)
-            | (PnmSubtype::Bitmap(encoding), ExtendedColorType::L1) => PnmHeader {
-                decoded: HeaderRecord::Bitmap(BitmapHeader {
-                    encoding,
-                    width,
-                    height,
-                }),
-                encoded: None,
-            },
+            (PnmSubtype::Bitmap(encoding), ExtendedColorType::L8 | ExtendedColorType::L1) => {
+                PnmHeader {
+                    decoded: HeaderRecord::Bitmap(BitmapHeader {
+                        encoding,
+                        height,
+                        width,
+                    }),
+                    encoded: None,
+                }
+            }
             (_, _) => {
-                return Err(ImageError::Parameter(ParameterError::from_kind(
-                    ParameterErrorKind::Generic(
-                        "Color type can not be represented in the chosen format".to_owned(),
+                return Err(ImageError::Unsupported(
+                    UnsupportedError::from_format_and_kind(
+                        ImageFormat::Pnm.into(),
+                        UnsupportedErrorKind::Color(color),
                     ),
-                )));
+                ))
             }
         };
 
@@ -295,10 +341,9 @@ impl<W: Write> ImageEncoder for PnmEncoder<W> {
         buf: &[u8],
         width: u32,
         height: u32,
-        color_type: ColorType,
+        color_type: ExtendedColorType,
     ) -> ImageResult<()> {
-        let expected_buffer_len =
-            (width as u64 * height as u64).saturating_mul(color_type.bytes_per_pixel() as u64);
+        let expected_buffer_len = color_type.buffer_size(width, height);
         assert_eq!(
             expected_buffer_len,
             buf.len() as u64,
@@ -424,15 +469,16 @@ impl<'a> CheckedDimensions<'a> {
                 (&Some(ArbitraryTuplType::GrayscaleAlpha), ExtendedColorType::La8) => (),
 
                 (&Some(ArbitraryTuplType::RGB), ExtendedColorType::Rgb8) => (),
+                (&Some(ArbitraryTuplType::RGB), ExtendedColorType::Rgb16) => (),
                 (&Some(ArbitraryTuplType::RGBAlpha), ExtendedColorType::Rgba8) => (),
+                (&Some(ArbitraryTuplType::RGBAlpha), ExtendedColorType::Rgba16) => (),
 
                 (&None, _) if depth == components => (),
                 (&Some(ArbitraryTuplType::Custom(_)), _) if depth == components => (),
                 _ if depth != components => {
                     return Err(ImageError::Parameter(ParameterError::from_kind(
                         ParameterErrorKind::Generic(format!(
-                            "Depth mismatch: header {} vs. color {}",
-                            depth, components
+                            "Depth mismatch: header {depth} vs. color {components}"
                         )),
                     )))
                 }
@@ -530,15 +576,15 @@ impl<'a> CheckedHeader<'a> {
 
 struct SampleWriter<'a>(&'a mut dyn Write);
 
-impl<'a> SampleWriter<'a> {
+impl SampleWriter<'_> {
     fn write_samples_ascii<V>(self, samples: V) -> io::Result<()>
     where
         V: Iterator,
         V::Item: fmt::Display,
     {
-        let mut auto_break_writer = AutoBreak::new(self.0, 70);
+        let mut auto_break_writer = AutoBreak::new(self.0, 70)?;
         for value in samples {
-            write!(auto_break_writer, "{} ", value)?;
+            write!(auto_break_writer, "{value} ")?;
         }
         auto_break_writer.flush()
     }
@@ -552,7 +598,7 @@ impl<'a> SampleWriter<'a> {
         let line_width = (width - 1) / 8 + 1;
 
         // We'll be writing single bytes, so buffer
-        let mut line_buffer = Vec::with_capacity(line_width as usize);
+        let mut line_buffer = vec_try_with_capacity(line_width as usize)?;
 
         for line in samples.chunks(width as usize) {
             for byte_bits in line.chunks(8) {
@@ -561,11 +607,11 @@ impl<'a> SampleWriter<'a> {
                     // Black pixels are encoded as 1s
                     if let Some(&v) = byte_bits.get(i) {
                         if v == V::default() {
-                            byte |= 1u8 << (7 - i)
+                            byte |= 1u8 << (7 - i);
                         }
                     }
                 }
-                line_buffer.push(byte)
+                line_buffer.push(byte);
             }
             self.0.write_all(line_buffer.as_slice())?;
             line_buffer.clear();
@@ -585,8 +631,8 @@ impl<'a> FlatSamples<'a> {
 
     fn all_smaller(&self, max_val: u32) -> bool {
         match *self {
-            FlatSamples::U8(arr) => arr.iter().any(|&val| u32::from(val) > max_val),
-            FlatSamples::U16(arr) => arr.iter().any(|&val| u32::from(val) > max_val),
+            FlatSamples::U8(arr) => arr.iter().all(|&val| u32::from(val) <= max_val),
+            FlatSamples::U16(arr) => arr.iter().all(|&val| u32::from(val) <= max_val),
         }
     }
 
@@ -641,7 +687,7 @@ impl<'a> From<&'a [u16]> for FlatSamples<'a> {
     }
 }
 
-impl<'a> TupleEncoding<'a> {
+impl TupleEncoding<'_> {
     fn write_image(&self, writer: &mut dyn Write) -> ImageResult<()> {
         match *self {
             TupleEncoding::PbmBits {
@@ -680,4 +726,45 @@ impl<'a> TupleEncoding<'a> {
                 .map_err(ImageError::IoError),
         }
     }
+}
+
+#[test]
+fn pbm_allows_black() {
+    let imgbuf = crate::DynamicImage::new_luma8(50, 50);
+
+    let mut buffer = vec![];
+    let encoder =
+        PnmEncoder::new(&mut buffer).with_subtype(PnmSubtype::Bitmap(SampleEncoding::Ascii));
+
+    imgbuf
+        .write_with_encoder(encoder)
+        .expect("all-zeroes is a black image");
+}
+
+#[test]
+fn pbm_allows_white() {
+    let imgbuf =
+        crate::DynamicImage::ImageLuma8(crate::ImageBuffer::from_pixel(50, 50, crate::Luma([1])));
+
+    let mut buffer = vec![];
+    let encoder =
+        PnmEncoder::new(&mut buffer).with_subtype(PnmSubtype::Bitmap(SampleEncoding::Ascii));
+
+    imgbuf
+        .write_with_encoder(encoder)
+        .expect("all-zeroes is a white image");
+}
+
+#[test]
+fn pbm_verifies_pixels() {
+    let imgbuf =
+        crate::DynamicImage::ImageLuma8(crate::ImageBuffer::from_pixel(50, 50, crate::Luma([255])));
+
+    let mut buffer = vec![];
+    let encoder =
+        PnmEncoder::new(&mut buffer).with_subtype(PnmSubtype::Bitmap(SampleEncoding::Ascii));
+
+    imgbuf
+        .write_with_encoder(encoder)
+        .expect_err("failed to catch violating samples");
 }

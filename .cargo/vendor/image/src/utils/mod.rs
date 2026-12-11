@@ -1,5 +1,6 @@
 //!  Utilities
 
+use std::collections::TryReserveError;
 use std::iter::repeat;
 
 #[inline(always)]
@@ -26,7 +27,7 @@ where
     for ((shift, i), j_inv) in i.zip(j_inv) {
         let j = buf_len - j_inv;
         let pixel = (buf[i] & (mask << shift)) >> shift;
-        func(pixel, &mut buf[j..(j + channels)])
+        func(pixel, &mut buf[j..(j + channels)]);
     }
 }
 
@@ -53,7 +54,7 @@ pub(crate) fn expand_bits(bit_depth: u8, row_size: u32, buf: &[u8]) -> Vec<u8> {
             // skip the pixels that can be neglected because scanlines should
             // start at byte boundaries
             if i % (row_len as usize) < (row_size as usize) {
-                let pixel = (v & mask << shift as usize) >> shift as usize;
+                let pixel = (v & (mask << shift as usize)) >> shift as usize;
                 p.push(pixel * scaling_factor);
             }
             i += 1;
@@ -66,7 +67,7 @@ pub(crate) fn expand_bits(bit_depth: u8, row_size: u32, buf: &[u8]) -> Vec<u8> {
 #[allow(dead_code)]
 // When no image formats that use it are enabled
 pub(crate) fn check_dimension_overflow(width: u32, height: u32, bytes_per_pixel: u8) -> bool {
-    width as u64 * height as u64 > std::u64::MAX / bytes_per_pixel as u64
+    u64::from(width) * u64::from(height) > u64::MAX / u64::from(bytes_per_pixel)
 }
 
 #[allow(dead_code)]
@@ -90,6 +91,13 @@ where
     } else {
         a
     }
+}
+
+#[inline]
+pub(crate) fn vec_try_with_capacity<T>(capacity: usize) -> Result<Vec<T>, TryReserveError> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(capacity)?;
+    Ok(vec)
 }
 
 #[cfg(test)]

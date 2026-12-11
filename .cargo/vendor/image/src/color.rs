@@ -2,10 +2,14 @@ use std::ops::{Index, IndexMut};
 
 use num_traits::{NumCast, ToPrimitive, Zero};
 
-use crate::traits::{Enlargeable, Pixel, Primitive};
+use crate::{
+    error::TryFromExtendedColorError,
+    traits::{Enlargeable, Pixel, Primitive},
+};
 
 /// An enumeration over supported color types and bit depths
 #[derive(Copy, PartialEq, Eq, Debug, Clone, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum ColorType {
     /// Pixel is 8-bit luminance
@@ -34,6 +38,7 @@ pub enum ColorType {
 
 impl ColorType {
     /// Returns the number of bytes contained in a pixel of `ColorType` ```c```
+    #[must_use]
     pub fn bytes_per_pixel(self) -> u8 {
         match self {
             ColorType::L8 => 1,
@@ -48,6 +53,7 @@ impl ColorType {
     }
 
     /// Returns if there is an alpha channel.
+    #[must_use]
     pub fn has_alpha(self) -> bool {
         use ColorType::*;
         match self {
@@ -57,6 +63,7 @@ impl ColorType {
     }
 
     /// Returns false if the color scheme is grayscale, true otherwise.
+    #[must_use]
     pub fn has_color(self) -> bool {
         use ColorType::*;
         match self {
@@ -67,11 +74,13 @@ impl ColorType {
 
     /// Returns the number of bits contained in a pixel of `ColorType` ```c``` (which will always be
     /// a multiple of 8).
+    #[must_use]
     pub fn bits_per_pixel(self) -> u16 {
         <u16 as From<u8>>::from(self.bytes_per_pixel()) * 8
     }
 
     /// Returns the number of color channels that make up this pixel
+    #[must_use]
     pub fn channel_count(self) -> u8 {
         let e: ExtendedColorType = self.into();
         e.channel_count()
@@ -87,6 +96,7 @@ impl ColorType {
 /// Another purpose is to advise users of a rough estimate of the accuracy and effort of the
 /// decoding from and encoding to such an image format.
 #[derive(Copy, PartialEq, Eq, Debug, Clone, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum ExtendedColorType {
     /// Pixel is 8-bit alpha
@@ -144,6 +154,8 @@ pub enum ExtendedColorType {
 
     /// Pixel is 8-bit CMYK
     Cmyk8,
+    /// Pixel is 16-bit CMYK
+    Cmyk16,
 
     /// Pixel is of unknown color type with the specified bits per pixel. This can apply to pixels
     /// which are associated with an external palette. In that case, the pixel value is an index
@@ -156,6 +168,7 @@ impl ExtendedColorType {
     ///
     /// Note that the `Unknown` variant returns a value of `1` since pixels can only be treated as
     /// an opaque datum by the library.
+    #[must_use]
     pub fn channel_count(self) -> u8 {
         match self {
             ExtendedColorType::A8
@@ -184,10 +197,93 @@ impl ExtendedColorType {
             | ExtendedColorType::Rgba16
             | ExtendedColorType::Rgba32F
             | ExtendedColorType::Bgra8
-            | ExtendedColorType::Cmyk8 => 4,
+            | ExtendedColorType::Cmyk8
+            | ExtendedColorType::Cmyk16 => 4,
         }
     }
+
+    /// Returns the number of bits per pixel for this color type.
+    #[must_use]
+    pub fn bits_per_pixel(&self) -> u16 {
+        match *self {
+            ExtendedColorType::A8 => 8,
+            ExtendedColorType::L1 => 1,
+            ExtendedColorType::La1 => 2,
+            ExtendedColorType::Rgb1 => 3,
+            ExtendedColorType::Rgba1 => 4,
+            ExtendedColorType::L2 => 2,
+            ExtendedColorType::La2 => 4,
+            ExtendedColorType::Rgb2 => 6,
+            ExtendedColorType::Rgba2 => 8,
+            ExtendedColorType::L4 => 4,
+            ExtendedColorType::La4 => 8,
+            ExtendedColorType::Rgb4 => 12,
+            ExtendedColorType::Rgba4 => 16,
+            ExtendedColorType::L8 => 8,
+            ExtendedColorType::La8 => 16,
+            ExtendedColorType::Rgb8 => 24,
+            ExtendedColorType::Rgba8 => 32,
+            ExtendedColorType::L16 => 16,
+            ExtendedColorType::La16 => 32,
+            ExtendedColorType::Rgb16 => 48,
+            ExtendedColorType::Rgba16 => 64,
+            ExtendedColorType::Rgb32F => 96,
+            ExtendedColorType::Rgba32F => 128,
+            ExtendedColorType::Bgr8 => 24,
+            ExtendedColorType::Bgra8 => 32,
+            ExtendedColorType::Cmyk8 => 32,
+            ExtendedColorType::Cmyk16 => 64,
+            ExtendedColorType::Unknown(bpp) => bpp as u16,
+        }
+    }
+
+    /// Returns the ColorType that is equivalent to this ExtendedColorType.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use image::{ColorType, ExtendedColorType};
+    ///
+    /// assert_eq!(Some(ColorType::L8), ExtendedColorType::L8.color_type());
+    /// assert_eq!(None, ExtendedColorType::L1.color_type());
+    /// ```
+    ///
+    /// The method is equivalent to converting via the `TryFrom`/`TryInto` traits except for the
+    /// error path. Choose the more ergonomic option in your usage.
+    ///
+    /// ```
+    /// use image::{ColorType, ExtendedColorType, ImageError};
+    ///
+    /// fn handle_errors() -> Result<(), ImageError> {
+    ///     let color: ColorType = ExtendedColorType::L8.try_into()?;
+    ///     assert_eq!(color, ColorType::L8);
+    ///     # Ok(())
+    /// }
+    /// ```
+    pub fn color_type(&self) -> Option<ColorType> {
+        match *self {
+            ExtendedColorType::L8 => Some(ColorType::L8),
+            ExtendedColorType::La8 => Some(ColorType::La8),
+            ExtendedColorType::Rgb8 => Some(ColorType::Rgb8),
+            ExtendedColorType::Rgba8 => Some(ColorType::Rgba8),
+            ExtendedColorType::L16 => Some(ColorType::L16),
+            ExtendedColorType::La16 => Some(ColorType::La16),
+            ExtendedColorType::Rgb16 => Some(ColorType::Rgb16),
+            ExtendedColorType::Rgba16 => Some(ColorType::Rgba16),
+            ExtendedColorType::Rgb32F => Some(ColorType::Rgb32F),
+            ExtendedColorType::Rgba32F => Some(ColorType::Rgba32F),
+            _ => None,
+        }
+    }
+
+    /// Returns the number of bytes required to hold a width x height image of this color type.
+    pub(crate) fn buffer_size(self, width: u32, height: u32) -> u64 {
+        let bpp = self.bits_per_pixel() as u64;
+        let row_pitch = (width as u64 * bpp).div_ceil(8);
+        row_pitch.saturating_mul(height as u64)
+    }
 }
+
 impl From<ColorType> for ExtendedColorType {
     fn from(c: ColorType) -> Self {
         match c {
@@ -205,6 +301,16 @@ impl From<ColorType> for ExtendedColorType {
     }
 }
 
+impl TryFrom<ExtendedColorType> for ColorType {
+    type Error = TryFromExtendedColorError;
+
+    fn try_from(value: ExtendedColorType) -> Result<ColorType, Self::Error> {
+        value
+            .color_type()
+            .ok_or(TryFromExtendedColorError { was: value })
+    }
+}
+
 macro_rules! define_colors {
     {$(
         $(#[$doc:meta])*
@@ -216,7 +322,7 @@ $( // START Structure definitions
 
 $(#[$doc])*
 #[derive(PartialEq, Eq, Clone, Debug, Copy, Hash)]
-#[repr(C)]
+#[repr(transparent)]
 #[allow(missing_docs)]
 pub struct $ident<T> (pub [T; $channels]);
 
@@ -236,6 +342,18 @@ impl<T: $($bound+)*> Pixel for $ident<T> {
     }
 
     const COLOR_MODEL: &'static str = $interpretation;
+
+    const HAS_ALPHA: bool = $alphas > 0;
+
+    #[inline]
+    fn alpha(&self) -> Self::Subpixel {
+        if Self::HAS_ALPHA {
+            // all our types have alpha channel at the end: RgbA, LumaA
+            *self.channels().last().unwrap()
+        } else {
+            Self::Subpixel::DEFAULT_MAX_VALUE
+        }
+    }
 
     fn channels4(&self) -> (T, T, T, T) {
         const CHANNELS: usize = $channels;
@@ -389,17 +507,25 @@ impl<T: Primitive> FromPrimitive<T> for T {
 // Note that in to-integer-conversion we are performing rounding but NumCast::from is implemented
 // as truncate towards zero. We emulate rounding by adding a bias.
 
+// All other special values are clamped inbetween 0.0 and 1.0 (infinities and subnormals)
+// NaN however always maps to NaN therefore we have to force it towards some value.
+// 1.0 (white) was picked as firefox and chrome choose to map NaN to that.
+#[inline]
+fn normalize_float(float: f32, max: f32) -> f32 {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    let clamped = if !(float < 1.0) { 1.0 } else { float.max(0.0) };
+    (clamped * max).round()
+}
+
 impl FromPrimitive<f32> for u8 {
     fn from_primitive(float: f32) -> Self {
-        let inner = (float.clamp(0.0, 1.0) * u8::MAX as f32).round();
-        NumCast::from(inner).unwrap()
+        NumCast::from(normalize_float(float, u8::MAX as f32)).unwrap()
     }
 }
 
 impl FromPrimitive<f32> for u16 {
     fn from_primitive(float: f32) -> Self {
-        let inner = (float.clamp(0.0, 1.0) * u16::MAX as f32).round();
-        NumCast::from(inner).unwrap()
+        NumCast::from(normalize_float(float, u16::MAX as f32)).unwrap()
     }
 }
 
@@ -444,6 +570,7 @@ impl FromPrimitive<u8> for u16 {
 /// Provides color conversions for the different pixel types.
 pub trait FromColor<Other> {
     /// Changes `self` to represent `Other` in the color space of `Self`
+    #[allow(clippy::wrong_self_convention)]
     fn from_color(&mut self, _: &Other);
 }
 
@@ -452,6 +579,7 @@ pub trait FromColor<Other> {
 // rather than assuming sRGB.
 pub(crate) trait IntoColor<Other> {
     /// Constructs a pixel of the target type and converts this pixel into it.
+    #[allow(clippy::wrong_self_convention)]
     fn into_color(&self) -> Other;
 }
 
@@ -459,6 +587,7 @@ impl<O, S> IntoColor<O> for S
 where
     O: Pixel + FromColor<S>,
 {
+    #[allow(clippy::wrong_self_convention)]
     fn into_color(&self) -> O {
         // Note we cannot use Pixel::CHANNELS_COUNT here to directly construct
         // the pixel due to a current bug/limitation of consts.
@@ -498,7 +627,7 @@ where
     T: FromPrimitive<S>,
 {
     fn from_color(&mut self, other: &LumaA<S>) {
-        self.channels_mut()[0] = T::from_primitive(other.channels()[0])
+        self.channels_mut()[0] = T::from_primitive(other.channels()[0]);
     }
 }
 
@@ -721,13 +850,13 @@ impl<T: Primitive> Blend for LumaA<T> {
         *self = LumaA([
             NumCast::from(max_t * out_luma).unwrap(),
             NumCast::from(max_t * alpha_final).unwrap(),
-        ])
+        ]);
     }
 }
 
 impl<T: Primitive> Blend for Luma<T> {
     fn blend(&mut self, other: &Luma<T>) {
-        *self = *other
+        *self = *other;
     }
 }
 
@@ -791,13 +920,13 @@ impl<T: Primitive> Blend for Rgba<T> {
             NumCast::from(max_t * out_g).unwrap(),
             NumCast::from(max_t * out_b).unwrap(),
             NumCast::from(max_t * alpha_final).unwrap(),
-        ])
+        ]);
     }
 }
 
 impl<T: Primitive> Blend for Rgb<T> {
     fn blend(&mut self, other: &Rgb<T>) {
-        *self = *other
+        *self = *other;
     }
 }
 
@@ -812,7 +941,7 @@ impl<T: Primitive> Invert for LumaA<T> {
         let l = self.0;
         let max = T::DEFAULT_MAX_VALUE;
 
-        *self = LumaA([max - l[0], l[1]])
+        *self = LumaA([max - l[0], l[1]]);
     }
 }
 
@@ -823,7 +952,7 @@ impl<T: Primitive> Invert for Luma<T> {
         let max = T::DEFAULT_MAX_VALUE;
         let l1 = max - l[0];
 
-        *self = Luma([l1])
+        *self = Luma([l1]);
     }
 }
 
@@ -833,7 +962,7 @@ impl<T: Primitive> Invert for Rgba<T> {
 
         let max = T::DEFAULT_MAX_VALUE;
 
-        *self = Rgba([max - rgba[0], max - rgba[1], max - rgba[2], rgba[3]])
+        *self = Rgba([max - rgba[0], max - rgba[1], max - rgba[2], rgba[3]]);
     }
 }
 
@@ -847,7 +976,7 @@ impl<T: Primitive> Invert for Rgb<T> {
         let g1 = max - rgb[1];
         let b1 = max - rgb[2];
 
-        *self = Rgb([r1, g1, b1])
+        *self = Rgb([r1, g1, b1]);
     }
 }
 

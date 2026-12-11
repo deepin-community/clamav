@@ -1,19 +1,22 @@
 #![allow(clippy::too_many_arguments)]
-
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::{error, fmt};
 
 use crate::error::{
-    ImageError, ImageResult, ParameterError, ParameterErrorKind, UnsupportedError,
-    UnsupportedErrorKind,
+    EncodingError, ImageError, ImageResult, UnsupportedError, UnsupportedErrorKind,
 };
-use crate::image::{ImageEncoder, ImageFormat};
+use crate::traits::PixelWithColorType;
 use crate::utils::clamp;
-use crate::{ColorType, GenericImageView, ImageBuffer, Luma, LumaA, Pixel, Rgb, Rgba};
+use crate::{
+    ColorType, DynamicImage, ExtendedColorType, GenericImageView, ImageBuffer, ImageEncoder,
+    ImageFormat, Luma, Pixel, Rgb,
+};
+
+use num_traits::ToPrimitive;
 
 use super::entropy::build_huff_lut_const;
 use super::transform;
-use crate::traits::PixelWithColorType;
 
 // Markers
 // Baseline DCT
@@ -30,6 +33,8 @@ static SOS: u8 = 0xDA;
 static DQT: u8 = 0xDB;
 // Application segments start and end
 static APP0: u8 = 0xE0;
+static APP1: u8 = 0xE1;
+static APP2: u8 = 0xE2;
 
 // section K.1
 // table K.1
@@ -149,6 +154,10 @@ static UNZIGZAG: [u8; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+// E x i f \0 \0
+/// The header for an EXIF APP1 segment
+static EXIF_HEADER: [u8; 6] = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00];
+
 /// A representation of a JPEG component
 #[derive(Copy, Clone)]
 struct Component {
@@ -219,9 +228,7 @@ impl<W: Write> BitWriter<W> {
     fn huffman_encode(&mut self, val: u8, table: &[(u8, u16); 256]) -> io::Result<()> {
         let (size, code) = table[val as usize];
 
-        if size > 16 {
-            panic!("bad huffman value");
-        }
+        assert!(size <= 16, "bad huffman value");
 
         self.write_bits(code, size)
     }
@@ -316,6 +323,7 @@ impl PixelDensity {
     /// Creates the most common pixel density type:
     /// the horizontal and the vertical density are equal,
     /// and measured in pixels per inch.
+    #[must_use]
     pub fn dpi(density: u16) -> Self {
         PixelDensity {
             density: (density, density),
@@ -334,6 +342,32 @@ impl Default for PixelDensity {
     }
 }
 
+/// Errors that can occur when encoding a JPEG image
+#[derive(Debug, Copy, Clone)]
+enum EncoderError {
+    /// JPEG does not support this size
+    InvalidSize(u32, u32),
+}
+
+impl fmt::Display for EncoderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncoderError::InvalidSize(w, h) => f.write_fmt(format_args!(
+                "Invalid image size ({w} x {h}) to encode as JPEG: \
+                 width and height must be >= 1 and <= 65535"
+            )),
+        }
+    }
+}
+
+impl From<EncoderError> for ImageError {
+    fn from(e: EncoderError) -> ImageError {
+        ImageError::Encoding(EncodingError::new(ImageFormat::Jpeg.into(), e))
+    }
+}
+
+impl error::Error for EncoderError {}
+
 /// The representation of a JPEG encoder
 pub struct JpegEncoder<W> {
     writer: BitWriter<W>,
@@ -347,6 +381,9 @@ pub struct JpegEncoder<W> {
     chroma_actable: Cow<'static, [(u8, u16); 256]>,
 
     pixel_density: PixelDensity,
+
+    icc_profile: Vec<u8>,
+    exif: Vec<u8>,
 }
 
 impl<W: Write> JpegEncoder<W> {
@@ -398,15 +435,11 @@ impl<W: Write> JpegEncoder<W> {
         };
 
         let mut tables = vec![STD_LUMA_QTABLE, STD_CHROMA_QTABLE];
-        tables.iter_mut().for_each(|t| {
-            t.iter_mut().for_each(|v| {
-                *v = clamp(
-                    (u32::from(*v) * scale + 50) / 100,
-                    1,
-                    u32::from(u8::max_value()),
-                ) as u8;
-            })
-        });
+        for t in tables.iter_mut() {
+            for v in t.iter_mut() {
+                *v = clamp((u32::from(*v) * scale + 50) / 100, 1, u32::from(u8::MAX)) as u8;
+            }
+        }
 
         JpegEncoder {
             writer: BitWriter::new(w),
@@ -420,6 +453,9 @@ impl<W: Write> JpegEncoder<W> {
             chroma_actable: Cow::Borrowed(&STD_CHROMA_AC_HUFF_LUT),
 
             pixel_density: PixelDensity::default(),
+
+            icc_profile: Vec::new(),
+            exif: Vec::new(),
         }
     }
 
@@ -445,10 +481,9 @@ impl<W: Write> JpegEncoder<W> {
         image: &[u8],
         width: u32,
         height: u32,
-        color_type: ColorType,
+        color_type: ExtendedColorType,
     ) -> ImageResult<()> {
-        let expected_buffer_len =
-            (width as u64 * height as u64).saturating_mul(color_type.bytes_per_pixel() as u64);
+        let expected_buffer_len = color_type.buffer_size(width, height);
         assert_eq!(
             expected_buffer_len,
             image.len() as u64,
@@ -457,33 +492,33 @@ impl<W: Write> JpegEncoder<W> {
         );
 
         match color_type {
-            ColorType::L8 => {
+            ExtendedColorType::L8 => {
                 let image: ImageBuffer<Luma<_>, _> =
                     ImageBuffer::from_raw(width, height, image).unwrap();
                 self.encode_image(&image)
             }
-            ColorType::La8 => {
-                let image: ImageBuffer<LumaA<_>, _> =
-                    ImageBuffer::from_raw(width, height, image).unwrap();
-                self.encode_image(&image)
-            }
-            ColorType::Rgb8 => {
+            ExtendedColorType::Rgb8 => {
                 let image: ImageBuffer<Rgb<_>, _> =
-                    ImageBuffer::from_raw(width, height, image).unwrap();
-                self.encode_image(&image)
-            }
-            ColorType::Rgba8 => {
-                let image: ImageBuffer<Rgba<_>, _> =
                     ImageBuffer::from_raw(width, height, image).unwrap();
                 self.encode_image(&image)
             }
             _ => Err(ImageError::Unsupported(
                 UnsupportedError::from_format_and_kind(
                     ImageFormat::Jpeg.into(),
-                    UnsupportedErrorKind::Color(color_type.into()),
+                    UnsupportedErrorKind::Color(color_type),
                 ),
             )),
         }
+    }
+
+    fn write_exif(&mut self) -> ImageResult<()> {
+        if !self.exif.is_empty() {
+            let mut formatted = EXIF_HEADER.to_vec();
+            formatted.extend_from_slice(&self.exif);
+            self.writer.write_segment(APP1, &formatted)?;
+        }
+
+        Ok(())
     }
 
     /// Encodes the given image.
@@ -503,28 +538,27 @@ impl<W: Write> JpegEncoder<W> {
         let color_type = I::Pixel::COLOR_TYPE;
         let num_components = if n == 1 || n == 2 { 1 } else { 3 };
 
+        let (width, height) = match (u16::try_from(image.width()), u16::try_from(image.height())) {
+            (Ok(w @ 1..), Ok(h @ 1..)) => (w, h),
+            _ => return Err(EncoderError::InvalidSize(image.width(), image.height()).into()),
+        };
+
         self.writer.write_marker(SOI)?;
 
         let mut buf = Vec::new();
 
         build_jfif_header(&mut buf, self.pixel_density);
         self.writer.write_segment(APP0, &buf)?;
+        self.write_exif()?;
+
+        // Write ICC profile chunks if present
+        self.write_icc_profile_chunks()?;
 
         build_frame_header(
             &mut buf,
             8,
-            // TODO: not idiomatic yet. Should be an EncodingError and mention jpg. Further it
-            // should check dimensions prior to writing.
-            u16::try_from(image.width()).map_err(|_| {
-                ImageError::Parameter(ParameterError::from_kind(
-                    ParameterErrorKind::DimensionMismatch,
-                ))
-            })?,
-            u16::try_from(image.height()).map_err(|_| {
-                ImageError::Parameter(ParameterError::from_kind(
-                    ParameterErrorKind::DimensionMismatch,
-                ))
-            })?,
+            width,
+            height,
             &self.components[..num_components],
         );
         self.writer.write_segment(SOF0, &buf)?;
@@ -578,7 +612,7 @@ impl<W: Write> JpegEncoder<W> {
         build_scan_header(&mut buf, &self.components[..num_components]);
         self.writer.write_segment(SOS, &buf)?;
 
-        if color_type.has_color() {
+        if ExtendedColorType::Rgb8 == color_type || ExtendedColorType::Rgba8 == color_type {
             self.encode_rgb(image)
         } else {
             self.encode_gray(image)
@@ -664,6 +698,43 @@ impl<W: Write> JpegEncoder<W> {
 
         Ok(())
     }
+
+    fn write_icc_profile_chunks(&mut self) -> io::Result<()> {
+        if self.icc_profile.is_empty() {
+            return Ok(());
+        }
+
+        const MAX_CHUNK_SIZE: usize = 65533 - 14;
+        const MAX_CHUNK_COUNT: usize = 255;
+        const MAX_ICC_PROFILE_SIZE: usize = MAX_CHUNK_SIZE * MAX_CHUNK_COUNT;
+
+        if self.icc_profile.len() > MAX_ICC_PROFILE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ICC profile too large",
+            ));
+        }
+
+        let chunk_iter = self.icc_profile.chunks(MAX_CHUNK_SIZE);
+        let num_chunks = chunk_iter.len() as u8;
+        let mut segment = Vec::new();
+
+        for (i, chunk) in chunk_iter.enumerate() {
+            let chunk_number = (i + 1) as u8;
+            let length = 14 + chunk.len();
+
+            segment.clear();
+            segment.reserve(length);
+            segment.extend_from_slice(b"ICC_PROFILE\0");
+            segment.push(chunk_number);
+            segment.push(num_chunks);
+            segment.extend_from_slice(chunk);
+
+            self.writer.write_segment(APP2, &segment)?;
+        }
+
+        Ok(())
+    }
 }
 
 impl<W: Write> ImageEncoder for JpegEncoder<W> {
@@ -673,9 +744,32 @@ impl<W: Write> ImageEncoder for JpegEncoder<W> {
         buf: &[u8],
         width: u32,
         height: u32,
-        color_type: ColorType,
+        color_type: ExtendedColorType,
     ) -> ImageResult<()> {
         self.encode(buf, width, height, color_type)
+    }
+
+    fn set_icc_profile(&mut self, icc_profile: Vec<u8>) -> Result<(), UnsupportedError> {
+        self.icc_profile = icc_profile;
+        Ok(())
+    }
+
+    fn set_exif_metadata(&mut self, exif: Vec<u8>) -> Result<(), UnsupportedError> {
+        self.exif = exif;
+        Ok(())
+    }
+
+    fn make_compatible_img(
+        &self,
+        _: crate::io::encoder::MethodSealedToImage,
+        img: &DynamicImage,
+    ) -> Option<DynamicImage> {
+        use ColorType::*;
+        match img.color() {
+            L8 | Rgb8 => None,
+            La8 | L16 | La16 => Some(img.to_luma8().into()),
+            Rgba8 | Rgb16 | Rgb32F | Rgba16 | Rgba32F => Some(img.to_rgb8().into()),
+        }
     }
 }
 
@@ -711,7 +805,7 @@ fn build_frame_header(
     m.extend_from_slice(&width.to_be_bytes());
     m.push(components.len() as u8);
 
-    for &comp in components.iter() {
+    for &comp in components {
         let hv = (comp.h << 4) | comp.v;
         m.extend_from_slice(&[comp.id, hv, comp.tq]);
     }
@@ -722,7 +816,7 @@ fn build_scan_header(m: &mut Vec<u8>, components: &[Component]) {
 
     m.push(components.len() as u8);
 
-    for &comp in components.iter() {
+    for &comp in components {
         let tables = (comp.dc_table << 4) | comp.ac_table;
         m.extend_from_slice(&[comp.id, tables]);
     }
@@ -787,19 +881,36 @@ fn encode_coefficient(coefficient: i32) -> (u8, u16) {
 
 #[inline]
 fn rgb_to_ycbcr<P: Pixel>(pixel: P) -> (u8, u8, u8) {
-    use crate::traits::Primitive;
-    use num_traits::cast::ToPrimitive;
-
     let [r, g, b] = pixel.to_rgb().0;
-    let max: f32 = P::Subpixel::DEFAULT_MAX_VALUE.to_f32().unwrap();
-    let r: f32 = r.to_f32().unwrap();
-    let g: f32 = g.to_f32().unwrap();
-    let b: f32 = b.to_f32().unwrap();
+    let r: i32 = i32::from(r.to_u8().unwrap());
+    let g: i32 = i32::from(g.to_u8().unwrap());
+    let b: i32 = i32::from(b.to_u8().unwrap());
 
-    // Coefficients from JPEG File Interchange Format (Version 1.02), multiplied for 255 maximum.
-    let y = 76.245 / max * r + 149.685 / max * g + 29.07 / max * b;
-    let cb = -43.0185 / max * r - 84.4815 / max * g + 127.5 / max * b + 128.;
-    let cr = 127.5 / max * r - 106.7685 / max * g - 20.7315 / max * b + 128.;
+    /*
+       JPEG RGB -> YCbCr is defined as following equations using Bt.601 Full Range matrix:
+       Y  =  0.29900 * R + 0.58700 * G + 0.11400 * B
+       Cb = -0.16874 * R - 0.33126 * G + 0.50000 * B  + 128
+       Cr =  0.50000 * R - 0.41869 * G - 0.08131 * B  + 128
+
+       To avoid using slow floating point conversion is done in fixed point,
+       using following coefficients with rounding to nearest integer mode:
+    */
+
+    const C_YR: i32 = 19595; // 0.29900 = 19595 * 2^-16
+    const C_YG: i32 = 38469; // 0.58700 = 38469 * 2^-16
+    const C_YB: i32 = 7471; // 0.11400 = 7471 * 2^-16
+    const Y_ROUNDING: i32 = (1 << 15) - 1; // + 0.5 to perform rounding shift right in-place
+    const C_UR: i32 = 11059; // 0.16874 = 11059 * 2^-16
+    const C_UG: i32 = 21709; // 0.33126 = 21709 * 2^-16
+    const C_UB: i32 = 32768; // 0.5 = 32768 * 2^-16
+    const UV_BIAS_ROUNDING: i32 = (128 * (1 << 16)) + ((1 << 15) - 1); // 128 + 0.5 = ((128 * (1 << 16)) + ((1 << 15) - 1)) * 2^-16 ; + 0.5 to perform rounding shift right in-place
+    const C_VR: i32 = C_UB; // 0.5 = 32768 * 2^-16
+    const C_VG: i32 = 27439; // 0.41869 = 27439 * 2^-16
+    const C_VB: i32 = 5329; // 0.08131409 = 5329 * 2^-16
+
+    let y = (C_YR * r + C_YG * g + C_YB * b + Y_ROUNDING) >> 16;
+    let cb = (-C_UR * r - C_UG * g + C_UB * b + UV_BIAS_ROUNDING) >> 16;
+    let cr = (C_VR * r - C_VG * g - C_VB * b + UV_BIAS_ROUNDING) >> 16;
 
     (y as u8, cb as u8, cr as u8)
 }
@@ -855,10 +966,8 @@ mod tests {
     #[cfg(feature = "benchmarks")]
     use test::Bencher;
 
-    use crate::color::ColorType;
-    use crate::error::ParameterErrorKind::DimensionMismatch;
-    use crate::image::ImageDecoder;
-    use crate::{ImageEncoder, ImageError};
+    use crate::{ColorType, DynamicImage, ExtendedColorType, ImageEncoder, ImageError};
+    use crate::{ImageDecoder as _, ImageFormat};
 
     use super::super::JpegDecoder;
     use super::{
@@ -887,7 +996,7 @@ mod tests {
         {
             let encoder = JpegEncoder::new_with_quality(&mut encoded_img, 100);
             encoder
-                .write_image(&img, 1, 1, ColorType::Rgb8)
+                .write_image(&img, 1, 1, ExtendedColorType::Rgb8)
                 .expect("Could not encode image");
         }
 
@@ -913,7 +1022,7 @@ mod tests {
         {
             let encoder = JpegEncoder::new_with_quality(&mut encoded_img, 100);
             encoder
-                .write_image(&img[..], 2, 2, ColorType::L8)
+                .write_image(&img[..], 2, 2, ExtendedColorType::L8)
                 .expect("Could not encode image");
         }
 
@@ -963,18 +1072,12 @@ mod tests {
         // Try to encode an image that is too large
         let mut encoded = Vec::new();
         let encoder = JpegEncoder::new_with_quality(&mut encoded, 100);
-        let result = encoder.write_image(&img, 65_536, 1, ColorType::L8);
-        match result {
-            Err(ImageError::Parameter(err)) => {
-                assert_eq!(err.kind(), DimensionMismatch)
-            }
-            other => {
-                panic!(
-                    "Encoding an image that is too large should return a DimensionError \
-                                it returned {:?} instead",
-                    other
-                )
-            }
+        let result = encoder.write_image(&img, 65_536, 1, ExtendedColorType::L8);
+        if !matches!(result, Err(ImageError::Encoding(_))) {
+            panic!(
+                "Encoding an image that is too large should return an \
+                EncodingError; it returned {result:?} instead"
+            )
         }
     }
 
@@ -1015,7 +1118,7 @@ mod tests {
         build_frame_header(&mut buf, 5, 100, 150, &components);
         assert_eq!(
             buf,
-            [5, 0, 150, 0, 100, 2, 1, 1 << 4 | 1, 5, 2, 1 << 4 | 1, 4]
+            [5, 0, 150, 0, 100, 2, 1, (1 << 4) | 1, 5, 2, (1 << 4) | 1, 4]
         );
     }
 
@@ -1043,7 +1146,7 @@ mod tests {
             },
         ];
         build_scan_header(&mut buf, &components);
-        assert_eq!(buf, [2, 1, 5 << 4 | 5, 2, 4 << 4 | 4, 0, 63, 0]);
+        assert_eq!(buf, [2, 1, (5 << 4) | 5, 2, (4 << 4) | 4, 0, 63, 0]);
     }
 
     #[test]
@@ -1073,7 +1176,31 @@ mod tests {
         let mut expected = vec![];
         expected.push(1);
         expected.extend_from_slice(&[0; 64]);
-        assert_eq!(buf, expected)
+        assert_eq!(buf, expected);
+    }
+
+    #[test]
+    fn check_color_types() {
+        const ALL: &[ColorType] = &[
+            ColorType::L8,
+            ColorType::L16,
+            ColorType::La8,
+            ColorType::Rgb8,
+            ColorType::Rgba8,
+            ColorType::La16,
+            ColorType::Rgb16,
+            ColorType::Rgba16,
+            ColorType::Rgb32F,
+            ColorType::Rgba32F,
+        ];
+
+        for color in ALL {
+            let image = DynamicImage::new(1, 1, *color);
+
+            image
+                .write_to(&mut Cursor::new(vec![]), ImageFormat::Jpeg)
+                .expect("supported or converted");
+        }
     }
 
     #[cfg(feature = "benchmarks")]
@@ -1082,6 +1209,20 @@ mod tests {
         b.iter(|| {
             let mut y = vec![];
             let _x = JpegEncoder::new(&mut y);
-        })
+        });
     }
+}
+
+// Tests regressions of `encode_image` against #1412, confusion about the subimage's position vs.
+// dimensions. (We no longer have a position, four `u32` returns was confusing).
+#[test]
+fn sub_image_encoder_regression_1412() {
+    let image = DynamicImage::new_rgb8(1280, 720);
+    let subimg = crate::imageops::crop_imm(&image, 0, 358, 425, 361);
+
+    let mut encoded_crop = vec![];
+    let mut encoder = JpegEncoder::new(&mut encoded_crop);
+
+    let result = encoder.encode_image(&*subimg);
+    assert!(result.is_ok(), "Failed to encode subimage: {result:?}");
 }
