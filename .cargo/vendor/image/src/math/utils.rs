@@ -1,6 +1,50 @@
 //! Shared mathematical utility functions.
-
 use std::cmp::max;
+use std::ops::{Add, Mul};
+
+use num_traits::MulAdd;
+
+#[cfg(any(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "fma"
+    ),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline(always)]
+/// Uses fused multiply add when available
+///
+/// It is important not to call it if FMA flag is not turned on,
+/// Rust inserts libc `fmaf` based implementation here if FMA is clearly not available at compile time.
+/// This needs for speed only, one rounding error don't do anything useful here, thus it's blocked when
+/// we can't detect FMA availability at compile time.
+pub(crate) fn multiply_accumulate<
+    T: Copy + Mul<T, Output = T> + Add<T, Output = T> + MulAdd<T, Output = T>,
+>(
+    acc: T,
+    a: T,
+    b: T,
+) -> T {
+    MulAdd::mul_add(a, b, acc)
+}
+
+#[inline(always)]
+#[cfg(not(any(
+    all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "fma"
+    ),
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+pub(crate) fn multiply_accumulate<
+    T: Copy + Mul<T, Output = T> + Add<T, Output = T> + MulAdd<T, Output = T>,
+>(
+    acc: T,
+    a: T,
+    b: T,
+) -> T {
+    acc + a * b
+}
 
 /// Calculates the width and height an image should be resized to.
 /// This preserves aspect ratio, and based on the `fill` parameter
@@ -16,8 +60,8 @@ pub(crate) fn resize_dimensions(
     nheight: u32,
     fill: bool,
 ) -> (u32, u32) {
-    let wratio = nwidth as f64 / width as f64;
-    let hratio = nheight as f64 / height as f64;
+    let wratio = f64::from(nwidth) / f64::from(width);
+    let hratio = f64::from(nheight) / f64::from(height);
 
     let ratio = if fill {
         f64::max(wratio, hratio)
@@ -25,15 +69,15 @@ pub(crate) fn resize_dimensions(
         f64::min(wratio, hratio)
     };
 
-    let nw = max((width as f64 * ratio).round() as u64, 1);
-    let nh = max((height as f64 * ratio).round() as u64, 1);
+    let nw = max((f64::from(width) * ratio).round() as u64, 1);
+    let nh = max((f64::from(height) * ratio).round() as u64, 1);
 
     if nw > u64::from(u32::MAX) {
-        let ratio = u32::MAX as f64 / width as f64;
-        (u32::MAX, max((height as f64 * ratio).round() as u32, 1))
+        let ratio = f64::from(u32::MAX) / f64::from(width);
+        (u32::MAX, max((f64::from(height) * ratio).round() as u32, 1))
     } else if nh > u64::from(u32::MAX) {
-        let ratio = u32::MAX as f64 / height as f64;
-        (max((width as f64 * ratio).round() as u32, 1), u32::MAX)
+        let ratio = f64::from(u32::MAX) / f64::from(height);
+        (max((f64::from(width) * ratio).round() as u32, 1), u32::MAX)
     } else {
         (nw as u32, nh as u32)
     }
@@ -46,10 +90,10 @@ mod test {
             if old_w == 0 || new_w == 0 { return true; }
             // In this case, the scaling is limited by scaling of height.
             // We could check that case separately but it does not conform to the same expectation.
-            if new_w as u64 * 400u64 >= old_w as u64 * u64::from(u32::MAX) { return true; }
+            if u64::from(new_w) * 400u64 >= u64::from(old_w) * u64::from(u32::MAX) { return true; }
 
-            let result = super::resize_dimensions(old_w, 400, new_w, ::std::u32::MAX, false);
-            let exact = (400_f64 * new_w as f64 / old_w as f64).round() as u32;
+            let result = super::resize_dimensions(old_w, 400, new_w, u32::MAX, false);
+            let exact = (400_f64 * f64::from(new_w) / f64::from(old_w)).round() as u32;
             result.0 == new_w && result.1 == exact.max(1)
         }
     }
@@ -59,10 +103,10 @@ mod test {
             if old_h == 0 || new_h == 0 { return true; }
             // In this case, the scaling is limited by scaling of width.
             // We could check that case separately but it does not conform to the same expectation.
-            if 400u64 * new_h as u64 >= old_h as u64 * u64::from(u32::MAX) { return true; }
+            if 400u64 * u64::from(new_h) >= u64::from(old_h) * u64::from(u32::MAX) { return true; }
 
-            let result = super::resize_dimensions(400, old_h, ::std::u32::MAX, new_h, false);
-            let exact = (400_f64 * new_h as f64 / old_h as f64).round() as u32;
+            let result = super::resize_dimensions(400, old_h, u32::MAX, new_h, false);
+            let exact = (400_f64 * f64::from(new_h) / f64::from(old_h)).round() as u32;
             result.1 == new_h && result.0 == exact.max(1)
         }
     }
@@ -87,12 +131,12 @@ mod test {
 
     #[test]
     fn resize_handles_overflow() {
-        let result = super::resize_dimensions(100, ::std::u32::MAX, 200, ::std::u32::MAX, true);
+        let result = super::resize_dimensions(100, u32::MAX, 200, u32::MAX, true);
         assert!(result.0 == 100);
-        assert!(result.1 == ::std::u32::MAX);
+        assert!(result.1 == u32::MAX);
 
-        let result = super::resize_dimensions(::std::u32::MAX, 100, ::std::u32::MAX, 200, true);
-        assert!(result.0 == ::std::u32::MAX);
+        let result = super::resize_dimensions(u32::MAX, 100, u32::MAX, 200, true);
+        assert!(result.0 == u32::MAX);
         assert!(result.1 == 100);
     }
 

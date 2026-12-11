@@ -1,292 +1,133 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Seek};
+use std::io::{self, BufRead, BufWriter, Seek, Write};
 use std::path::Path;
-use std::u32;
+use std::{iter, mem::size_of};
 
-use crate::codecs::*;
+use crate::io::encoder::ImageEncoderBoxed;
+use crate::{codecs::*, ExtendedColorType, ImageReader};
 
-use crate::dynimage::DynamicImage;
-use crate::error::{ImageError, ImageFormatHint, ImageResult};
-use crate::image;
-use crate::image::ImageFormat;
-#[allow(unused_imports)] // When no features are supported
-use crate::image::{ImageDecoder, ImageEncoder};
-use crate::{
-    color,
-    error::{UnsupportedError, UnsupportedErrorKind},
-    ImageOutputFormat,
+use crate::error::{
+    ImageError, ImageFormatHint, ImageResult, LimitError, LimitErrorKind, ParameterError,
+    ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
 };
-
-pub(crate) fn open_impl(path: &Path) -> ImageResult<DynamicImage> {
-    let buffered_read = BufReader::new(File::open(path).map_err(ImageError::IoError)?);
-
-    load(buffered_read, ImageFormat::from_path(path)?)
-}
+use crate::{DynamicImage, ImageDecoder, ImageFormat};
 
 /// Create a new image from a Reader.
 ///
 /// Assumes the reader is already buffered. For optimal performance,
 /// consider wrapping the reader with a `BufReader::new()`.
 ///
-/// Try [`io::Reader`] for more advanced uses.
-///
-/// [`io::Reader`]: io/struct.Reader.html
-#[allow(unused_variables)]
-// r is unused if no features are supported.
+/// Try [`ImageReader`] for more advanced uses.
 pub fn load<R: BufRead + Seek>(r: R, format: ImageFormat) -> ImageResult<DynamicImage> {
-    load_inner(r, super::Limits::default(), format)
+    let mut reader = ImageReader::new(r);
+    reader.set_format(format);
+    reader.decode()
 }
 
-pub(crate) trait DecoderVisitor {
-    type Result;
-    fn visit_decoder<'a, D: ImageDecoder<'a>>(self, decoder: D) -> ImageResult<Self::Result>;
-}
-
-pub(crate) fn load_decoder<R: BufRead + Seek, V: DecoderVisitor>(
-    r: R,
-    format: ImageFormat,
-    limits: super::Limits,
-    visitor: V,
-) -> ImageResult<V::Result> {
-    #[allow(unreachable_patterns)]
-    // Default is unreachable if all features are supported.
-    match format {
-        #[cfg(feature = "avif-decoder")]
-        image::ImageFormat::Avif => visitor.visit_decoder(avif::AvifDecoder::new(r)?),
-        #[cfg(feature = "png")]
-        image::ImageFormat::Png => visitor.visit_decoder(png::PngDecoder::with_limits(r, limits)?),
-        #[cfg(feature = "gif")]
-        image::ImageFormat::Gif => visitor.visit_decoder(gif::GifDecoder::new(r)?),
-        #[cfg(feature = "jpeg")]
-        image::ImageFormat::Jpeg => visitor.visit_decoder(jpeg::JpegDecoder::new(r)?),
-        #[cfg(feature = "webp")]
-        image::ImageFormat::WebP => visitor.visit_decoder(webp::WebPDecoder::new(r)?),
-        #[cfg(feature = "tiff")]
-        image::ImageFormat::Tiff => visitor.visit_decoder(tiff::TiffDecoder::new(r)?),
-        #[cfg(feature = "tga")]
-        image::ImageFormat::Tga => visitor.visit_decoder(tga::TgaDecoder::new(r)?),
-        #[cfg(feature = "dds")]
-        image::ImageFormat::Dds => visitor.visit_decoder(dds::DdsDecoder::new(r)?),
-        #[cfg(feature = "bmp")]
-        image::ImageFormat::Bmp => visitor.visit_decoder(bmp::BmpDecoder::new(r)?),
-        #[cfg(feature = "ico")]
-        image::ImageFormat::Ico => visitor.visit_decoder(ico::IcoDecoder::new(r)?),
-        #[cfg(feature = "hdr")]
-        image::ImageFormat::Hdr => visitor.visit_decoder(hdr::HdrAdapter::new(BufReader::new(r))?),
-        #[cfg(feature = "exr")]
-        image::ImageFormat::OpenExr => visitor.visit_decoder(openexr::OpenExrDecoder::new(r)?),
-        #[cfg(feature = "pnm")]
-        image::ImageFormat::Pnm => visitor.visit_decoder(pnm::PnmDecoder::new(r)?),
-        #[cfg(feature = "farbfeld")]
-        image::ImageFormat::Farbfeld => visitor.visit_decoder(farbfeld::FarbfeldDecoder::new(r)?),
-        #[cfg(feature = "qoi")]
-        image::ImageFormat::Qoi => visitor.visit_decoder(qoi::QoiDecoder::new(r)?),
-        _ => Err(ImageError::Unsupported(
-            ImageFormatHint::Exact(format).into(),
-        )),
-    }
-}
-
-pub(crate) fn load_inner<R: BufRead + Seek>(
-    r: R,
-    limits: super::Limits,
-    format: ImageFormat,
-) -> ImageResult<DynamicImage> {
-    struct LoadVisitor(super::Limits);
-
-    impl DecoderVisitor for LoadVisitor {
-        type Result = DynamicImage;
-
-        fn visit_decoder<'a, D: ImageDecoder<'a>>(
-            self,
-            mut decoder: D,
-        ) -> ImageResult<Self::Result> {
-            let mut limits = self.0;
-            // Check that we do not allocate a bigger buffer than we are allowed to
-            // FIXME: should this rather go in `DynamicImage::from_decoder` somehow?
-            limits.reserve(decoder.total_bytes())?;
-            decoder.set_limits(limits)?;
-            DynamicImage::from_decoder(decoder)
-        }
-    }
-
-    load_decoder(r, format, limits.clone(), LoadVisitor(limits))
-}
-
-pub(crate) fn image_dimensions_impl(path: &Path) -> ImageResult<(u32, u32)> {
-    let format = image::ImageFormat::from_path(path)?;
-    let reader = BufReader::new(File::open(path)?);
-    image_dimensions_with_format_impl(reader, format)
-}
-
-#[allow(unused_variables)]
-// fin is unused if no features are supported.
-pub(crate) fn image_dimensions_with_format_impl<R: BufRead + Seek>(
-    buffered_read: R,
-    format: ImageFormat,
-) -> ImageResult<(u32, u32)> {
-    struct DimVisitor;
-
-    impl DecoderVisitor for DimVisitor {
-        type Result = (u32, u32);
-        fn visit_decoder<'a, D: ImageDecoder<'a>>(self, decoder: D) -> ImageResult<Self::Result> {
-            Ok(decoder.dimensions())
-        }
-    }
-
-    load_decoder(buffered_read, format, super::Limits::default(), DimVisitor)
-}
-
-#[allow(unused_variables)]
-// Most variables when no features are supported
-pub(crate) fn save_buffer_impl(
-    path: &Path,
+/// Saves the supplied buffer to a file at the path specified.
+///
+/// The image format is derived from the file extension. The buffer is assumed to have the correct
+/// format according to the specified color type. This will lead to corrupted files if the buffer
+/// contains malformed data.
+pub fn save_buffer(
+    path: impl AsRef<Path>,
     buf: &[u8],
     width: u32,
     height: u32,
-    color: color::ColorType,
+    color: impl Into<ExtendedColorType>,
 ) -> ImageResult<()> {
-    let format = ImageFormat::from_path(path)?;
-    save_buffer_with_format_impl(path, buf, width, height, color, format)
+    let format = ImageFormat::from_path(path.as_ref())?;
+    save_buffer_with_format(path, buf, width, height, color, format)
 }
 
-#[allow(unused_variables)]
-// Most variables when no features are supported
-pub(crate) fn save_buffer_with_format_impl(
-    path: &Path,
+/// Saves the supplied buffer to a file given the path and desired format.
+///
+/// The buffer is assumed to have the correct format according to the specified color type. This
+/// will lead to corrupted files if the buffer contains malformed data.
+pub fn save_buffer_with_format(
+    path: impl AsRef<Path>,
     buf: &[u8],
     width: u32,
     height: u32,
-    color: color::ColorType,
+    color: impl Into<ExtendedColorType>,
     format: ImageFormat,
 ) -> ImageResult<()> {
     let buffered_file_write = &mut BufWriter::new(File::create(path)?); // always seekable
-
-    let format = match format {
-        #[cfg(feature = "pnm")]
-        image::ImageFormat::Pnm => {
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map_or("".to_string(), |s| s.to_ascii_lowercase());
-            ImageOutputFormat::Pnm(match &*ext {
-                "pbm" => pnm::PnmSubtype::Bitmap(pnm::SampleEncoding::Binary),
-                "pgm" => pnm::PnmSubtype::Graymap(pnm::SampleEncoding::Binary),
-                "ppm" => pnm::PnmSubtype::Pixmap(pnm::SampleEncoding::Binary),
-                "pam" => pnm::PnmSubtype::ArbitraryMap,
-                _ => {
-                    return Err(ImageError::Unsupported(
-                        ImageFormatHint::Exact(format).into(),
-                    ))
-                } // Unsupported Pnm subtype.
-            })
-        }
-        // #[cfg(feature = "hdr")]
-        // image::ImageFormat::Hdr => hdr::HdrEncoder::new(fout).encode(&[Rgb<f32>], width, height), // usize
-        format => format.into(),
-    };
-
-    write_buffer_impl(buffered_file_write, buf, width, height, color, format)
+    let encoder = encoder_for_format(format, buffered_file_write)?;
+    encoder.write_image(buf, width, height, color.into())
 }
 
-#[allow(unused_variables)]
-// Most variables when no features are supported
-pub(crate) fn write_buffer_impl<W: std::io::Write + Seek>(
-    buffered_write: &mut W,
-    buf: &[u8],
-    width: u32,
-    height: u32,
-    color: color::ColorType,
-    format: ImageOutputFormat,
-) -> ImageResult<()> {
-    match format {
+pub(crate) fn encoder_for_format<'a, W: Write + Seek>(
+    format: ImageFormat,
+    buffered_write: &'a mut W,
+) -> ImageResult<Box<dyn ImageEncoderBoxed + 'a>> {
+    Ok(match format {
         #[cfg(feature = "png")]
-        ImageOutputFormat::Png => {
-            png::PngEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::Png => Box::new(png::PngEncoder::new(buffered_write)),
         #[cfg(feature = "jpeg")]
-        ImageOutputFormat::Jpeg(quality) => {
-            jpeg::JpegEncoder::new_with_quality(buffered_write, quality)
-                .write_image(buf, width, height, color)
-        }
+        ImageFormat::Jpeg => Box::new(jpeg::JpegEncoder::new(buffered_write)),
         #[cfg(feature = "pnm")]
-        ImageOutputFormat::Pnm(subtype) => pnm::PnmEncoder::new(buffered_write)
-            .with_subtype(subtype)
-            .write_image(buf, width, height, color),
+        ImageFormat::Pnm => Box::new(pnm::PnmEncoder::new(buffered_write)),
         #[cfg(feature = "gif")]
-        ImageOutputFormat::Gif => {
-            gif::GifEncoder::new(buffered_write).encode(buf, width, height, color)
-        }
+        ImageFormat::Gif => Box::new(gif::GifEncoder::new(buffered_write)),
         #[cfg(feature = "ico")]
-        ImageOutputFormat::Ico => {
-            ico::IcoEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::Ico => Box::new(ico::IcoEncoder::new(buffered_write)),
         #[cfg(feature = "bmp")]
-        ImageOutputFormat::Bmp => {
-            bmp::BmpEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
-        #[cfg(feature = "farbfeld")]
-        ImageOutputFormat::Farbfeld => {
-            farbfeld::FarbfeldEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::Bmp => Box::new(bmp::BmpEncoder::new(buffered_write)),
+        #[cfg(feature = "ff")]
+        ImageFormat::Farbfeld => Box::new(farbfeld::FarbfeldEncoder::new(buffered_write)),
         #[cfg(feature = "tga")]
-        ImageOutputFormat::Tga => {
-            tga::TgaEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::Tga => Box::new(tga::TgaEncoder::new(buffered_write)),
         #[cfg(feature = "exr")]
-        ImageOutputFormat::OpenExr => {
-            openexr::OpenExrEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::OpenExr => Box::new(openexr::OpenExrEncoder::new(buffered_write)),
         #[cfg(feature = "tiff")]
-        ImageOutputFormat::Tiff => {
-            tiff::TiffEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
-        #[cfg(feature = "avif-encoder")]
-        ImageOutputFormat::Avif => {
-            avif::AvifEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::Tiff => Box::new(tiff::TiffEncoder::new(buffered_write)),
+        #[cfg(feature = "avif")]
+        ImageFormat::Avif => Box::new(avif::AvifEncoder::new(buffered_write)),
         #[cfg(feature = "qoi")]
-        ImageOutputFormat::Qoi => {
-            qoi::QoiEncoder::new(buffered_write).write_image(buf, width, height, color)
-        }
+        ImageFormat::Qoi => Box::new(qoi::QoiEncoder::new(buffered_write)),
         #[cfg(feature = "webp")]
-        ImageOutputFormat::WebP => {
-            webp::WebPEncoder::new_lossless(buffered_write).write_image(buf, width, height, color)
+        ImageFormat::WebP => Box::new(webp::WebPEncoder::new_lossless(buffered_write)),
+        #[cfg(feature = "hdr")]
+        ImageFormat::Hdr => Box::new(hdr::HdrEncoder::new(buffered_write)),
+        _ => {
+            return Err(ImageError::Unsupported(
+                UnsupportedError::from_format_and_kind(
+                    ImageFormatHint::Unknown,
+                    UnsupportedErrorKind::Format(ImageFormatHint::Name(format!("{format:?}"))),
+                ),
+            ));
         }
-
-        image::ImageOutputFormat::Unsupported(msg) => Err(ImageError::Unsupported(
-            UnsupportedError::from_format_and_kind(
-                ImageFormatHint::Unknown,
-                UnsupportedErrorKind::Format(ImageFormatHint::Name(msg)),
-            ),
-        )),
-    }
+    })
 }
 
-static MAGIC_BYTES: [(&[u8], ImageFormat); 23] = [
-    (b"\x89PNG\r\n\x1a\n", ImageFormat::Png),
-    (&[0xff, 0xd8, 0xff], ImageFormat::Jpeg),
-    (b"GIF89a", ImageFormat::Gif),
-    (b"GIF87a", ImageFormat::Gif),
-    (b"RIFF", ImageFormat::WebP), // TODO: better magic byte detection, see https://github.com/image-rs/image/issues/660
-    (b"MM\x00*", ImageFormat::Tiff),
-    (b"II*\x00", ImageFormat::Tiff),
-    (b"DDS ", ImageFormat::Dds),
-    (b"BM", ImageFormat::Bmp),
-    (&[0, 0, 1, 0], ImageFormat::Ico),
-    (b"#?RADIANCE", ImageFormat::Hdr),
-    (b"P1", ImageFormat::Pnm),
-    (b"P2", ImageFormat::Pnm),
-    (b"P3", ImageFormat::Pnm),
-    (b"P4", ImageFormat::Pnm),
-    (b"P5", ImageFormat::Pnm),
-    (b"P6", ImageFormat::Pnm),
-    (b"P7", ImageFormat::Pnm),
-    (b"farbfeld", ImageFormat::Farbfeld),
-    (b"\0\0\0 ftypavif", ImageFormat::Avif),
-    (b"\0\0\0\x1cftypavif", ImageFormat::Avif),
-    (&[0x76, 0x2f, 0x31, 0x01], ImageFormat::OpenExr), // = &exr::meta::magic_number::BYTES
-    (b"qoif", ImageFormat::Qoi),
+static MAGIC_BYTES: [(&[u8], &[u8], ImageFormat); 22] = [
+    (b"\x89PNG\r\n\x1a\n", b"", ImageFormat::Png),
+    (&[0xff, 0xd8, 0xff], b"", ImageFormat::Jpeg),
+    (b"GIF89a", b"", ImageFormat::Gif),
+    (b"GIF87a", b"", ImageFormat::Gif),
+    (
+        b"RIFF\0\0\0\0WEBP",
+        b"\xFF\xFF\xFF\xFF\0\0\0\0",
+        ImageFormat::WebP,
+    ),
+    (b"MM\x00*", b"", ImageFormat::Tiff),
+    (b"II*\x00", b"", ImageFormat::Tiff),
+    (b"DDS ", b"", ImageFormat::Dds),
+    (b"BM", b"", ImageFormat::Bmp),
+    (&[0, 0, 1, 0], b"", ImageFormat::Ico),
+    (b"#?RADIANCE", b"", ImageFormat::Hdr),
+    (b"\0\0\0\0ftypavif", b"\xFF\xFF\0\0", ImageFormat::Avif),
+    (&[0x76, 0x2f, 0x31, 0x01], b"", ImageFormat::OpenExr), // = &exr::meta::magic_number::BYTES
+    (b"qoif", b"", ImageFormat::Qoi),
+    (b"P1", b"", ImageFormat::Pnm),
+    (b"P2", b"", ImageFormat::Pnm),
+    (b"P3", b"", ImageFormat::Pnm),
+    (b"P4", b"", ImageFormat::Pnm),
+    (b"P5", b"", ImageFormat::Pnm),
+    (b"P6", b"", ImageFormat::Pnm),
+    (b"P7", b"", ImageFormat::Pnm),
+    (b"farbfeld", b"", ImageFormat::Farbfeld),
 ];
 
 /// Guess image format from memory block
@@ -302,11 +143,362 @@ pub fn guess_format(buffer: &[u8]) -> ImageResult<ImageFormat> {
 }
 
 pub(crate) fn guess_format_impl(buffer: &[u8]) -> Option<ImageFormat> {
-    for &(signature, format) in &MAGIC_BYTES {
-        if buffer.starts_with(signature) {
+    for &(signature, mask, format) in &MAGIC_BYTES {
+        if mask.is_empty() {
+            if buffer.starts_with(signature) {
+                return Some(format);
+            }
+        } else if buffer.len() >= signature.len()
+            && buffer
+                .iter()
+                .zip(signature.iter())
+                .zip(mask.iter().chain(iter::repeat(&0xFF)))
+                .all(|((&byte, &sig), &mask)| byte & mask == sig)
+        {
             return Some(format);
         }
     }
 
     None
+}
+
+/// Decodes a specific region of the image, represented by the rectangle
+/// starting from ```x``` and ```y``` and having ```length``` and ```width```
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_rect<D, F1, F2, E>(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    buf: &mut [u8],
+    row_pitch: usize,
+    decoder: &mut D,
+    scanline_bytes: usize,
+    mut seek_scanline: F1,
+    mut read_scanline: F2,
+) -> ImageResult<()>
+where
+    D: ImageDecoder,
+    F1: FnMut(&mut D, u64) -> io::Result<()>,
+    F2: FnMut(&mut D, &mut [u8]) -> Result<(), E>,
+    ImageError: From<E>,
+{
+    let scanline_bytes = u64::try_from(scanline_bytes).unwrap();
+    let row_pitch = u64::try_from(row_pitch).unwrap();
+
+    let (x, y, width, height) = (
+        u64::from(x),
+        u64::from(y),
+        u64::from(width),
+        u64::from(height),
+    );
+    let dimensions = decoder.dimensions();
+    let bytes_per_pixel = u64::from(decoder.color_type().bytes_per_pixel());
+    let row_bytes = bytes_per_pixel * u64::from(dimensions.0);
+    let total_bytes = width * height * bytes_per_pixel;
+
+    assert!(
+        buf.len() >= usize::try_from(total_bytes).unwrap_or(usize::MAX),
+        "output buffer too short\n expected `{}`, provided `{}`",
+        total_bytes,
+        buf.len()
+    );
+
+    let mut current_scanline = 0;
+    let mut tmp = Vec::new();
+    let mut tmp_scanline = None;
+
+    {
+        // Read a range of the image starting from byte number `start` and continuing until byte
+        // number `end`. Updates `current_scanline` and `bytes_read` appropriately.
+        let mut read_image_range =
+            |mut start: u64, end: u64, mut output: &mut [u8]| -> ImageResult<()> {
+                // If the first scanline we need is already stored in the temporary buffer, then handle
+                // it first.
+                let target_scanline = start / scanline_bytes;
+                if tmp_scanline == Some(target_scanline) {
+                    let position = target_scanline * scanline_bytes;
+                    let offset = start.saturating_sub(position);
+                    let len = (end - start)
+                        .min(scanline_bytes - offset)
+                        .min(end - position);
+
+                    output
+                        .write_all(&tmp[offset as usize..][..len as usize])
+                        .unwrap();
+                    start += len;
+
+                    if start == end {
+                        return Ok(());
+                    }
+                }
+
+                let target_scanline = start / scanline_bytes;
+                if target_scanline != current_scanline {
+                    seek_scanline(decoder, target_scanline)?;
+                    current_scanline = target_scanline;
+                }
+
+                let mut position = current_scanline * scanline_bytes;
+                while position < end {
+                    if position >= start && end - position >= scanline_bytes {
+                        read_scanline(decoder, &mut output[..(scanline_bytes as usize)])?;
+                        output = &mut output[scanline_bytes as usize..];
+                    } else {
+                        tmp.resize(scanline_bytes as usize, 0u8);
+                        read_scanline(decoder, &mut tmp)?;
+                        tmp_scanline = Some(current_scanline);
+
+                        let offset = start.saturating_sub(position);
+                        let len = (end - start)
+                            .min(scanline_bytes - offset)
+                            .min(end - position);
+
+                        output
+                            .write_all(&tmp[offset as usize..][..len as usize])
+                            .unwrap();
+                    }
+
+                    current_scanline += 1;
+                    position += scanline_bytes;
+                }
+                Ok(())
+            };
+
+        if x + width > u64::from(dimensions.0)
+            || y + height > u64::from(dimensions.1)
+            || width == 0
+            || height == 0
+        {
+            return Err(ImageError::Parameter(ParameterError::from_kind(
+                ParameterErrorKind::DimensionMismatch,
+            )));
+        }
+        if scanline_bytes > usize::MAX as u64 {
+            return Err(ImageError::Limits(LimitError::from_kind(
+                LimitErrorKind::InsufficientMemory,
+            )));
+        }
+
+        if x == 0 && width == u64::from(dimensions.0) && row_pitch == row_bytes {
+            let start = x * bytes_per_pixel + y * row_bytes;
+            let end = (x + width) * bytes_per_pixel + (y + height - 1) * row_bytes;
+            read_image_range(start, end, buf)?;
+        } else {
+            for (output_slice, row) in buf.chunks_mut(row_pitch as usize).zip(y..(y + height)) {
+                let start = x * bytes_per_pixel + row * row_bytes;
+                let end = (x + width) * bytes_per_pixel + row * row_bytes;
+                read_image_range(start, end, output_slice)?;
+            }
+        }
+    }
+
+    // Seek back to the start
+    Ok(seek_scanline(decoder, 0)?)
+}
+
+/// Reads all of the bytes of a decoder into a Vec<T>. No particular alignment
+/// of the output buffer is guaranteed.
+///
+/// Panics if there isn't enough memory to decode the image.
+pub(crate) fn decoder_to_vec<T>(decoder: impl ImageDecoder) -> ImageResult<Vec<T>>
+where
+    T: crate::traits::Primitive + bytemuck::Pod,
+{
+    let total_bytes = usize::try_from(decoder.total_bytes());
+    if total_bytes.is_err() || total_bytes.unwrap() > isize::MAX as usize {
+        return Err(ImageError::Limits(LimitError::from_kind(
+            LimitErrorKind::InsufficientMemory,
+        )));
+    }
+
+    let mut buf = vec![num_traits::Zero::zero(); total_bytes.unwrap() / size_of::<T>()];
+    decoder.read_image(bytemuck::cast_slice_mut(buf.as_mut_slice()))?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ColorType;
+    use std::io;
+
+    use super::{load_rect, ImageDecoder, ImageResult};
+
+    #[test]
+    fn test_load_rect() {
+        struct MockDecoder {
+            scanline_number: u64,
+            scanline_bytes: u64,
+        }
+        impl ImageDecoder for MockDecoder {
+            fn dimensions(&self) -> (u32, u32) {
+                (5, 5)
+            }
+            fn color_type(&self) -> ColorType {
+                ColorType::L8
+            }
+            fn read_image(self, _buf: &mut [u8]) -> ImageResult<()> {
+                unimplemented!()
+            }
+            fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+                (*self).read_image(buf)
+            }
+        }
+
+        const DATA: [u8; 25] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24,
+        ];
+
+        fn seek_scanline(m: &mut MockDecoder, n: u64) -> io::Result<()> {
+            m.scanline_number = n;
+            Ok(())
+        }
+        fn read_scanline(m: &mut MockDecoder, buf: &mut [u8]) -> io::Result<()> {
+            let bytes_read = m.scanline_number * m.scanline_bytes;
+            if bytes_read >= 25 {
+                return Ok(());
+            }
+
+            let len = m.scanline_bytes.min(25 - bytes_read);
+            buf[..(len as usize)].copy_from_slice(&DATA[(bytes_read as usize)..][..(len as usize)]);
+            m.scanline_number += 1;
+            Ok(())
+        }
+
+        for scanline_bytes in 1..30 {
+            let mut output = [0u8; 26];
+
+            load_rect(
+                0,
+                0,
+                5,
+                5,
+                &mut output,
+                5,
+                &mut MockDecoder {
+                    scanline_number: 0,
+                    scanline_bytes,
+                },
+                scanline_bytes as usize,
+                seek_scanline,
+                read_scanline,
+            )
+            .unwrap();
+            assert_eq!(output[0..25], DATA);
+            assert_eq!(output[25], 0);
+
+            output = [0u8; 26];
+            load_rect(
+                3,
+                2,
+                1,
+                1,
+                &mut output,
+                1,
+                &mut MockDecoder {
+                    scanline_number: 0,
+                    scanline_bytes,
+                },
+                scanline_bytes as usize,
+                seek_scanline,
+                read_scanline,
+            )
+            .unwrap();
+            assert_eq!(output[0..2], [13, 0]);
+
+            output = [0u8; 26];
+            load_rect(
+                3,
+                2,
+                2,
+                2,
+                &mut output,
+                2,
+                &mut MockDecoder {
+                    scanline_number: 0,
+                    scanline_bytes,
+                },
+                scanline_bytes as usize,
+                seek_scanline,
+                read_scanline,
+            )
+            .unwrap();
+            assert_eq!(output[0..5], [13, 14, 18, 19, 0]);
+
+            output = [0u8; 26];
+            load_rect(
+                1,
+                1,
+                2,
+                4,
+                &mut output,
+                2,
+                &mut MockDecoder {
+                    scanline_number: 0,
+                    scanline_bytes,
+                },
+                scanline_bytes as usize,
+                seek_scanline,
+                read_scanline,
+            )
+            .unwrap();
+            assert_eq!(output[0..9], [6, 7, 11, 12, 16, 17, 21, 22, 0]);
+        }
+    }
+
+    #[test]
+    fn test_load_rect_single_scanline() {
+        const DATA: [u8; 25] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24,
+        ];
+
+        struct MockDecoder;
+        impl ImageDecoder for MockDecoder {
+            fn dimensions(&self) -> (u32, u32) {
+                (5, 5)
+            }
+            fn color_type(&self) -> ColorType {
+                ColorType::L8
+            }
+            fn read_image(self, _buf: &mut [u8]) -> ImageResult<()> {
+                unimplemented!()
+            }
+            fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+                (*self).read_image(buf)
+            }
+        }
+
+        // Ensure that seek scanline is called only once.
+        let mut seeks = 0;
+        let seek_scanline = |_d: &mut MockDecoder, n: u64| -> io::Result<()> {
+            seeks += 1;
+            assert_eq!(n, 0);
+            assert_eq!(seeks, 1);
+            Ok(())
+        };
+
+        fn read_scanline(_m: &mut MockDecoder, buf: &mut [u8]) -> io::Result<()> {
+            buf.copy_from_slice(&DATA);
+            Ok(())
+        }
+
+        let mut output = [0; 26];
+        load_rect(
+            1,
+            1,
+            2,
+            4,
+            &mut output,
+            2,
+            &mut MockDecoder,
+            DATA.len(),
+            seek_scanline,
+            read_scanline,
+        )
+        .unwrap();
+        assert_eq!(output[0..9], [6, 7, 11, 12, 16, 17, 21, 22, 0]);
+    }
 }

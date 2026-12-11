@@ -1,13 +1,11 @@
-use std::borrow::Cow;
-use std::io;
-use std::mem;
-use std::iter;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+use core::iter;
+use core::mem;
+
+use super::decoder::{DecodingError, OutputBuffer, PLTE_CHANNELS};
 use crate::common::Frame;
 use crate::MemoryLimit;
-
-use super::decoder::{
-    PLTE_CHANNELS, DecodingError, OutputBuffer
-};
 
 pub(crate) const N_CHANNELS: usize = 4;
 
@@ -25,47 +23,56 @@ pub enum ColorOutput {
     Indexed = 1,
 }
 
-pub(crate) type FillBufferCallback<'a> = &'a mut dyn FnMut(&mut OutputBuffer<'_>) -> Result<usize, DecodingError>;
+pub(crate) type FillBufferCallback<'a> =
+    &'a mut dyn FnMut(&mut OutputBuffer<'_>) -> Result<usize, DecodingError>;
 
 /// Deinterlaces and expands to RGBA if needed
 pub(crate) struct PixelConverter {
-    memory_limit: MemoryLimit,
     color_output: ColorOutput,
     buffer: Vec<u8>,
     global_palette: Option<Vec<u8>>,
 }
 
 impl PixelConverter {
-    pub(crate) fn new(color_output: ColorOutput, memory_limit: MemoryLimit) -> Self {
+    pub(crate) const fn new(color_output: ColorOutput) -> Self {
         Self {
-            memory_limit,
             color_output,
             buffer: Vec::new(),
             global_palette: None,
         }
     }
 
-    pub(crate) fn check_buffer_size(&mut self, frame: &Frame<'_>) -> Result<usize, DecodingError> {
-        let pixel_bytes = self.memory_limit
+    pub(crate) fn check_buffer_size(
+        &self,
+        frame: &Frame<'_>,
+        memory_limit: &MemoryLimit,
+    ) -> Result<usize, DecodingError> {
+        let pixel_bytes = memory_limit
             .buffer_size(self.color_output, frame.width, frame.height)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "image is too large"))?;
+            .ok_or_else(|| DecodingError::OutOfMemory)?;
 
         debug_assert_eq!(
-            pixel_bytes, self.buffer_size(frame).unwrap(),
+            pixel_bytes,
+            self.buffer_size(frame).unwrap(),
             "Checked computation diverges from required buffer size"
         );
         Ok(pixel_bytes)
     }
 
     #[inline]
-    pub(crate) fn read_frame(&mut self, frame: &mut Frame<'_>, data_callback: FillBufferCallback<'_>) -> Result<(), DecodingError> {
-        let pixel_bytes = self.check_buffer_size(frame)?;
+    pub(crate) fn read_frame(
+        &mut self,
+        frame: &mut Frame<'_>,
+        data_callback: FillBufferCallback<'_>,
+        memory_limit: &MemoryLimit,
+    ) -> Result<(), DecodingError> {
+        let pixel_bytes = self.check_buffer_size(frame, memory_limit)?;
         let mut vec = match mem::replace(&mut frame.buffer, Cow::Borrowed(&[])) {
             // reuse buffer if possible without reallocating
             Cow::Owned(mut vec) if vec.capacity() >= pixel_bytes => {
                 vec.resize(pixel_bytes, 0);
                 vec
-            },
+            }
             // resizing would realloc anyway, and 0-init is faster than a copy
             _ => vec![0; pixel_bytes],
         };
@@ -76,13 +83,13 @@ impl PixelConverter {
     }
 
     #[inline]
-    pub(crate) fn buffer_size(&self, frame: &Frame<'_>) -> Option<usize> {
+    pub(crate) const fn buffer_size(&self, frame: &Frame<'_>) -> Option<usize> {
         self.line_length(frame).checked_mul(frame.height as usize)
     }
 
     #[inline]
-    pub(crate) fn line_length(&self, frame: &Frame<'_>) -> usize {
-        use self::ColorOutput::*;
+    pub(crate) const fn line_length(&self, frame: &Frame<'_>) -> usize {
+        use self::ColorOutput::{Indexed, RGBA};
         match self.color_output {
             RGBA => frame.width as usize * N_CHANNELS,
             Indexed => frame.width as usize,
@@ -91,7 +98,12 @@ impl PixelConverter {
 
     /// Use `read_into_buffer` to deinterlace
     #[inline(never)]
-    pub(crate) fn fill_buffer(&mut self, current_frame: &Frame<'_>, mut buf: &mut [u8], data_callback: FillBufferCallback<'_>) -> Result<bool, DecodingError> {
+    pub(crate) fn fill_buffer(
+        &mut self,
+        current_frame: &Frame<'_>,
+        mut buf: &mut [u8],
+        data_callback: FillBufferCallback<'_>,
+    ) -> Result<bool, DecodingError> {
         loop {
             let decode_into = match self.color_output {
                 // When decoding indexed data, LZW can write the pixels directly
@@ -115,27 +127,38 @@ impl PixelConverter {
                     match self.color_output {
                         ColorOutput::RGBA => {
                             let transparent = current_frame.transparent;
-                            let palette: &[u8] = current_frame.palette.as_deref()
+                            let palette: &[u8] = current_frame
+                                .palette
+                                .as_deref()
                                 .or(self.global_palette.as_deref())
                                 .unwrap_or_default(); // next_frame_info already checked it won't happen
 
                             let (pixels, rest) = buf.split_at_mut(bytes_decoded * N_CHANNELS);
                             buf = rest;
 
-                            for (rgba, idx) in pixels.chunks_exact_mut(N_CHANNELS).zip(self.buffer.iter().copied().take(bytes_decoded)) {
+                            for (rgba, idx) in pixels
+                                .chunks_exact_mut(N_CHANNELS)
+                                .zip(self.buffer.iter().copied().take(bytes_decoded))
+                            {
                                 let plte_offset = PLTE_CHANNELS * idx as usize;
-                                if let Some(colors) = palette.get(plte_offset..plte_offset+PLTE_CHANNELS) {
+                                if let Some(colors) =
+                                    palette.get(plte_offset..plte_offset + PLTE_CHANNELS)
+                                {
                                     rgba[0] = colors[0];
                                     rgba[1] = colors[1];
                                     rgba[2] = colors[2];
                                     rgba[3] = if let Some(t) = transparent {
-                                        if t == idx { 0x00 } else { 0xFF }
+                                        if t == idx {
+                                            0x00
+                                        } else {
+                                            0xFF
+                                        }
                                     } else {
                                         0xFF
                                     };
                                 }
                             }
-                        },
+                        }
                         ColorOutput::Indexed => {
                             buf = &mut buf[bytes_decoded..];
                         }
@@ -143,7 +166,7 @@ impl PixelConverter {
                     if buf.is_empty() {
                         return Ok(true);
                     }
-                },
+                }
             }
         }
     }
@@ -163,21 +186,34 @@ impl PixelConverter {
     /// Applies deinterlacing
     ///
     /// Set `frame.interlaced = false` afterwards if you're putting the buffer back into the `Frame`
-    pub(crate) fn read_into_buffer(&mut self, frame: &Frame<'_>, buf: &mut [u8], data_callback: FillBufferCallback<'_>) -> Result<(), DecodingError> {
+    pub(crate) fn read_into_buffer(
+        &mut self,
+        frame: &Frame<'_>,
+        buf: &mut [u8],
+        data_callback: FillBufferCallback<'_>,
+    ) -> Result<(), DecodingError> {
         if frame.interlaced {
             let width = self.line_length(frame);
-            for row in (InterlaceIterator { len: frame.height, next: 0, pass: 0 }) {
+            for row in (InterlaceIterator {
+                len: frame.height,
+                next: 0,
+                pass: 0,
+            }) {
                 // this can't overflow 32-bit, because row never equals (maximum) height
                 let start = row * width;
                 // Handle a too-small buffer and 32-bit usize overflow without panicking
-                let line = buf.get_mut(start..).and_then(|b| b.get_mut(..width))
+                let line = buf
+                    .get_mut(start..)
+                    .and_then(|b| b.get_mut(..width))
                     .ok_or_else(|| DecodingError::format("buffer too small"))?;
                 if !self.fill_buffer(frame, line, data_callback)? {
                     return Err(DecodingError::format("image truncated"));
                 }
             }
         } else {
-            let buf = self.buffer_size(frame).and_then(|buffer_size| buf.get_mut(..buffer_size))
+            let buf = self
+                .buffer_size(frame)
+                .and_then(|buffer_size| buf.get_mut(..buffer_size))
                 .ok_or_else(|| DecodingError::format("buffer too small"))?;
             if !self.fill_buffer(frame, buf, data_callback)? {
                 return Err(DecodingError::format("image truncated"));
@@ -216,8 +252,11 @@ impl iter::Iterator for InterlaceIterator {
 
 #[cfg(test)]
 mod test {
+    use alloc::vec::Vec;
+
     use super::InterlaceIterator;
 
+    #[rustfmt::skip]
     #[test]
     fn test_interlace_iterator() {
         for &(len, expect) in &[
@@ -248,7 +287,11 @@ mod test {
 
     #[test]
     fn interlace_max() {
-        let iter = InterlaceIterator { len: 0xFFFF, next: 0, pass: 0 };
+        let iter = InterlaceIterator {
+            len: 0xFFFF,
+            next: 0,
+            pass: 0,
+        };
         assert_eq!(65533, iter.last().unwrap());
     }
 }

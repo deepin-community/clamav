@@ -86,6 +86,13 @@ trait Stateful {
 struct Link {
     prev: Code,
     byte: u8,
+    first: u8,
+}
+
+#[derive(Clone)]
+struct DerivationBase {
+    code: Code,
+    first: u8,
 }
 
 #[derive(Default)]
@@ -116,17 +123,24 @@ trait CodeBuffer {
     fn new(min_size: u8) -> Self;
     fn reset(&mut self, min_size: u8);
     fn bump_code_size(&mut self);
+
     /// Retrieve the next symbol, refilling if necessary.
     fn next_symbol(&mut self, inp: &mut &[u8]) -> Option<Code>;
     /// Refill the internal buffer.
     fn refill_bits(&mut self, inp: &mut &[u8]);
-    /// Get the next buffered code word.
-    fn get_bits(&mut self) -> Option<Code>;
+
+    fn peek_bits(&self, code: &mut [Code; BURST]) -> usize;
+    fn consume_bits(&mut self, code_cnt: u8);
+
     fn max_code(&self) -> Code;
     fn code_size(&self) -> u8;
 }
 
-struct DecodeState<CodeBuffer> {
+trait CodegenConstants {
+    const YIELD_ON_FULL: bool;
+}
+
+struct DecodeState<CodeBuffer, Constants: CodegenConstants> {
     /// The original minimum code size.
     min_size: u8,
     /// The table of decoded codes.
@@ -134,7 +148,7 @@ struct DecodeState<CodeBuffer> {
     /// The buffer of decoded data.
     buffer: Buffer,
     /// The link which we are still decoding and its original code.
-    last: Option<(Code, Link)>,
+    last: Option<DerivationBase>,
     /// The next code entry.
     next_code: Code,
     /// Code to reset all tables.
@@ -149,7 +163,14 @@ struct DecodeState<CodeBuffer> {
     implicit_reset: bool,
     /// The buffer for decoded words.
     code_buffer: CodeBuffer,
+    #[allow(dead_code)]
+    constants: core::marker::PhantomData<Constants>,
 }
+
+// We have a buffer of 64 bits. So at max size at most 5 units can be read at once without
+// refilling the buffer. At smaller code sizes there are more. We tune for 6 here, by slight
+// experimentation. This may be an architecture dependent constant.
+const BURST: usize = 6;
 
 struct Buffer {
     bytes: Box<[u8]>,
@@ -160,6 +181,65 @@ struct Buffer {
 struct Table {
     inner: Vec<Link>,
     depths: Vec<u16>,
+}
+
+/// Describes the static parameters for creating a decoder.
+#[derive(Clone, Debug)]
+pub struct Configuration {
+    order: BitOrder,
+    size: u8,
+    tiff: bool,
+    yield_on_full: bool,
+}
+
+impl Configuration {
+    /// Create a configuration to decode with the specified bit order and symbol size.
+    pub fn new(order: BitOrder, size: u8) -> Self {
+        super::assert_decode_size(size);
+        Configuration {
+            order,
+            size,
+            tiff: false,
+            yield_on_full: false,
+        }
+    }
+
+    /// Create a configuration for a TIFF compatible decoder.
+    pub fn with_tiff_size_switch(order: BitOrder, size: u8) -> Self {
+        super::assert_decode_size(size);
+        Configuration {
+            order,
+            size,
+            tiff: true,
+            yield_on_full: false,
+        }
+    }
+
+    /// Immediately yield to the caller when the decoder buffer is full.
+    ///
+    /// This can be used for `libtiff` compatibility. It will use a "relaxed" stream interpretation
+    /// that need not contain an explicit EOF. Instead, the decoder is expected to stop fetching
+    /// symbols when some out-of-band specified length of the decoded text has been reached. The
+    /// caller indicates this maximum length through the available output buffer space.
+    ///
+    /// Symbols afterwards must not be expected to be valid. On filling the output buffer space
+    /// completely, the decoder will return immediately to the caller instead of potentially
+    /// interpreting the following bit-stream (and returning an error on doing so).
+    ///
+    /// Default: `false`.
+    pub fn with_yield_on_full_buffer(self, do_yield: bool) -> Self {
+        Configuration {
+            yield_on_full: do_yield,
+            ..self
+        }
+    }
+
+    /// Create a new decoder with the define configuration.
+    pub fn build(self) -> Decoder {
+        Decoder {
+            state: Decoder::from_configuration(&self),
+        }
+    }
 }
 
 impl Decoder {
@@ -173,14 +253,7 @@ impl Decoder {
     ///
     /// The `size` needs to be in the interval `0..=12`.
     pub fn new(order: BitOrder, size: u8) -> Self {
-        type Boxed = Box<dyn Stateful + Send + 'static>;
-        super::assert_decode_size(size);
-        let state = match order {
-            BitOrder::Lsb => Box::new(DecodeState::<LsbBuffer>::new(size)) as Boxed,
-            BitOrder::Msb => Box::new(DecodeState::<MsbBuffer>::new(size)) as Boxed,
-        };
-
-        Decoder { state }
+        Configuration::new(order, size).build()
     }
 
     /// Create a TIFF compatible decoder with the specified bit order and symbol size.
@@ -193,22 +266,50 @@ impl Decoder {
     ///
     /// The `size` needs to be in the interval `0..=12`.
     pub fn with_tiff_size_switch(order: BitOrder, size: u8) -> Self {
-        type Boxed = Box<dyn Stateful + Send + 'static>;
-        super::assert_decode_size(size);
-        let state = match order {
-            BitOrder::Lsb => {
-                let mut state = Box::new(DecodeState::<LsbBuffer>::new(size));
-                state.is_tiff = true;
-                state as Boxed
-            }
-            BitOrder::Msb => {
-                let mut state = Box::new(DecodeState::<MsbBuffer>::new(size));
-                state.is_tiff = true;
-                state as Boxed
-            }
-        };
+        Configuration::with_tiff_size_switch(order, size).build()
+    }
 
-        Decoder { state }
+    fn from_configuration(configuration: &Configuration) -> Box<dyn Stateful + Send + 'static> {
+        struct NoYield;
+        struct YieldOnFull;
+
+        impl CodegenConstants for NoYield {
+            const YIELD_ON_FULL: bool = false;
+        }
+
+        impl CodegenConstants for YieldOnFull {
+            const YIELD_ON_FULL: bool = true;
+        }
+
+        type Boxed = Box<dyn Stateful + Send + 'static>;
+        match (configuration.order, configuration.yield_on_full) {
+            (BitOrder::Lsb, false) => {
+                let mut state =
+                    Box::new(DecodeState::<LsbBuffer, NoYield>::new(configuration.size));
+                state.is_tiff = configuration.tiff;
+                state as Boxed
+            }
+            (BitOrder::Lsb, true) => {
+                let mut state = Box::new(DecodeState::<LsbBuffer, YieldOnFull>::new(
+                    configuration.size,
+                ));
+                state.is_tiff = configuration.tiff;
+                state as Boxed
+            }
+            (BitOrder::Msb, false) => {
+                let mut state =
+                    Box::new(DecodeState::<MsbBuffer, NoYield>::new(configuration.size));
+                state.is_tiff = configuration.tiff;
+                state as Boxed
+            }
+            (BitOrder::Msb, true) => {
+                let mut state = Box::new(DecodeState::<MsbBuffer, YieldOnFull>::new(
+                    configuration.size,
+                ));
+                state.is_tiff = configuration.tiff;
+                state as Boxed
+            }
+        }
     }
 
     /// Decode some bytes from `inp` and write result to `out`.
@@ -554,7 +655,7 @@ impl IntoVec<'_> {
 #[path = "decode_into_async.rs"]
 mod impl_decode_into_async;
 
-impl<C: CodeBuffer> DecodeState<C> {
+impl<C: CodeBuffer, CgC: CodegenConstants> DecodeState<C, CgC> {
     fn new(min_size: u8) -> Self {
         DecodeState {
             min_size,
@@ -568,6 +669,7 @@ impl<C: CodeBuffer> DecodeState<C> {
             is_tiff: false,
             implicit_reset: true,
             code_buffer: CodeBuffer::new(min_size),
+            constants: core::marker::PhantomData,
         }
     }
 
@@ -584,7 +686,7 @@ impl<C: CodeBuffer> DecodeState<C> {
     }
 }
 
-impl<C: CodeBuffer> Stateful for DecodeState<C> {
+impl<C: CodeBuffer, CgC: CodegenConstants> Stateful for DecodeState<C, CgC> {
     fn has_ended(&self) -> bool {
         self.has_ended
     }
@@ -685,7 +787,10 @@ impl<C: CodeBuffer> Stateful for DecodeState<C> {
 
                                 self.buffer.fill_reconstruct(&self.table, init_code);
                                 let link = self.table.at(init_code).clone();
-                                code_link = Some((init_code, link));
+                                code_link = Some(DerivationBase {
+                                    code: init_code,
+                                    first: link.first,
+                                });
                             } else {
                                 // We require an explicit reset.
                                 status = Err(LzwError::InvalidCode);
@@ -694,7 +799,10 @@ impl<C: CodeBuffer> Stateful for DecodeState<C> {
                             // Reconstruct the first code in the buffer.
                             self.buffer.fill_reconstruct(&self.table, init_code);
                             let link = self.table.at(init_code).clone();
-                            code_link = Some((init_code, link));
+                            code_link = Some(DerivationBase {
+                                code: init_code,
+                                first: link.first,
+                            });
                         }
                     }
                 }
@@ -704,14 +812,16 @@ impl<C: CodeBuffer> Stateful for DecodeState<C> {
         };
 
         // Track an empty `burst` (see below) means we made no progress.
-        let mut burst_required_for_progress = false;
+        let mut have_yet_to_decode_data = false;
+
         // Restore the previous state, if any.
-        if let Some((code, link)) = code_link.take() {
-            code_link = Some((code, link));
+        if code_link.is_some() {
             let remain = self.buffer.buffer();
             // Check if we can fully finish the buffer.
             if remain.len() > out.len() {
                 if out.is_empty() {
+                    // This also implies the buffer is _not_ empty and we will not enter any
+                    // decoding loop.
                     status = Ok(LzwStatus::NoProgress);
                 } else {
                     out.copy_from_slice(&remain[..out.len()]);
@@ -720,210 +830,297 @@ impl<C: CodeBuffer> Stateful for DecodeState<C> {
                 }
             } else if remain.is_empty() {
                 status = Ok(LzwStatus::NoProgress);
-                burst_required_for_progress = true;
+                have_yet_to_decode_data = true;
             } else {
                 let consumed = remain.len();
                 out[..consumed].copy_from_slice(remain);
                 self.buffer.consume(consumed);
                 out = &mut out[consumed..];
-                burst_required_for_progress = false;
+                have_yet_to_decode_data = false;
             }
         }
 
-        // The tracking state for a burst.
-        // These are actually initialized later but compiler wasn't smart enough to fully optimize
-        // out the init code so that appears outside th loop.
-        // TODO: maybe we can make it part of the state but it's dubious if that really gives a
-        // benefit over stack usage? Also the slices stored here would need some treatment as we
-        // can't infect the main struct with a lifetime.
-        let mut burst = [0; 6];
-        let mut bytes = [0u16; 6];
-        let mut target: [&mut [u8]; 6] = Default::default();
         // A special reference to out slice which holds the last decoded symbol.
         let mut last_decoded: Option<&[u8]> = None;
 
-        while let Some((mut code, mut link)) = code_link.take() {
-            if out.is_empty() && !self.buffer.buffer().is_empty() {
-                code_link = Some((code, link));
-                break;
-            }
+        if self.buffer.buffer().is_empty() {
+            // Hot loop that writes data to the output as long as we can do so directly from the
+            // input stream. As an invariant of this block we did not need to use the buffer to
+            // store a decoded code word. Testing the condition ahead of time avoids a test in the
+            // loop body since every code path where the buffer is filled already breaks.
+            //
+            // In a previous iteration of the code we trusted compiler optimization to work this
+            // out but it seems that it does not. Another edit hidden behind some performance work
+            // then edited out the check, inadvertently changing the behavior for callers that
+            // relied on being able to provide an empty output buffer and still receiving a useful
+            // signal about the state of the stream.
 
-            let mut burst_size = 0;
-            // Ensure the code buffer is full, we're about to request some codes.
-            // Note that this also ensures at least one code is in the buffer if any input is left.
-            self.refill_bits(&mut inp);
-            // A burst is a sequence of decodes that are completely independent of each other. This
-            // is the case if neither is an end code, a clear code, or a next code, i.e. we have
-            // all of them in the decoding table and thus known their depths, and additionally if
-            // we can decode them directly into the output buffer.
-            for b in &mut burst {
-                // TODO: does it actually make a perf difference to avoid reading new bits here?
-                *b = match self.get_bits() {
-                    None => break,
-                    Some(code) => code,
-                };
+            // A burst is a sequence of code words that are independently decoded, i.e. they do not
+            // change the state of the decoder in ways that would influence the interpretation of
+            // each other. That is: they are not special symbols, they do not make us increase the
+            // code size, they are each codes already in the tree before the burst.
+            //
+            // The tracking state for a burst. These are actually initialized later but compiler
+            // wasn't smart enough to fully optimize out the init code so that appears outside the
+            // loop.
+            let mut burst = [0; BURST];
+            let mut burst_byte_len = [0u16; BURST];
+            let mut burst_byte = [0u8; BURST];
+            let mut target: [&mut [u8]; BURST] = Default::default();
 
-                // We can commit the previous burst code, and will take a slice from the output
-                // buffer. This also avoids the bounds check in the tight loop later.
-                if burst_size > 0 {
-                    let len = bytes[burst_size - 1];
-                    let (into, tail) = out.split_at_mut(usize::from(len));
-                    target[burst_size - 1] = into;
-                    out = tail;
+            loop {
+                // In particular, we *also* break if the output buffer is still empty. Especially
+                // when the output parameter was an empty slice, we must try to fetch at least one
+                // code but with YIELD_ON_FULL we do not.
+                if CgC::YIELD_ON_FULL && out.is_empty() {
+                    break;
                 }
 
-                // Check that we don't overflow the code size with all codes we burst decode.
-                if let Some(potential_code) = self.next_code.checked_add(burst_size as u16) {
-                    burst_size += 1;
-                    if potential_code == self.code_buffer.max_code() - Code::from(self.is_tiff) {
+                let mut deriv = match code_link.take() {
+                    Some(link) => link,
+                    None => {
+                        // TODO: we do not need to break here. This does not indicate that the buffer
+                        // has been filled, rather it indicates we have reset the state. The next code
+                        // should be part of the initial alphabet. However the first code is special in
+                        // the sense of not creating a new code itself. This is handled correctly in
+                        // the initialization prior to the loop; and in particular that handling as
+                        // written currently relies on putting it into the buffer; so handling it we
+                        // would need to ensure that either the buffer is fully cleared after its use,
+                        // or use another implementation of handling that first code.
                         break;
                     }
-                } else {
-                    // next_code overflowed
-                    break;
-                }
+                };
 
-                // A burst code can't be special.
-                if *b == self.clear_code || *b == self.end_code || *b >= self.next_code {
-                    break;
-                }
+                // Ensure the code buffer is full, we're about to request some codes.
+                // Note that this also ensures at least one code is in the buffer if any input is left.
+                self.refill_bits(&mut inp);
+                let cnt = self.code_buffer.peek_bits(&mut burst);
 
-                // Read the code length and check that we can decode directly into the out slice.
-                let len = self.table.depths[usize::from(*b)];
-                if out.len() < usize::from(len) {
-                    break;
-                }
-
-                bytes[burst_size - 1] = len;
-            }
-
-            // No code left, and no more bytes to fill the buffer.
-            if burst_size == 0 {
-                if burst_required_for_progress {
-                    status = Ok(LzwStatus::NoProgress);
-                }
-                code_link = Some((code, link));
-                break;
-            }
-
-            burst_required_for_progress = false;
-            // Note that the very last code in the burst buffer doesn't actually belong to the
-            // burst itself. TODO: sometimes it could, we just don't differentiate between the
-            // breaks and a loop end condition above. That may be a speed advantage?
-            let (&new_code, burst) = burst[..burst_size].split_last().unwrap();
-
-            // The very tight loop for restoring the actual burst.
-            for (&burst, target) in burst.iter().zip(&mut target[..burst_size - 1]) {
-                let cha = self.table.reconstruct(burst, target);
-                // TODO: this pushes into a Vec, maybe we can make this cleaner.
-                // Theoretically this has a branch and llvm tends to be flaky with code layout for
-                // the case of requiring an allocation (which can't occur in practice).
-                let new_link = self.table.derive(&link, cha, code);
-                self.next_code += 1;
-                code = burst;
-                link = new_link;
-            }
-
-            // Update the slice holding the last decoded word.
-            if let Some(new_last) = target[..burst_size - 1].last_mut() {
-                let slice = core::mem::replace(new_last, &mut []);
-                last_decoded = Some(&*slice);
-            }
-
-            // Now handle the special codes.
-            if new_code == self.clear_code {
-                self.reset_tables();
-                last_decoded = None;
-                continue;
-            }
-
-            if new_code == self.end_code {
-                self.has_ended = true;
-                status = Ok(LzwStatus::Done);
-                last_decoded = None;
-                break;
-            }
-
-            if new_code > self.next_code {
-                status = Err(LzwError::InvalidCode);
-                last_decoded = None;
-                break;
-            }
-
-            let required_len = if new_code == self.next_code {
-                self.table.depths[usize::from(code)] + 1
-            } else {
-                self.table.depths[usize::from(new_code)]
-            };
-
-            let cha;
-            let is_in_buffer;
-            // Check if we will need to store our current state into the buffer.
-            if usize::from(required_len) > out.len() {
-                is_in_buffer = true;
-                if new_code == self.next_code {
-                    // last_decoded will be Some if we have restored any code into the out slice.
-                    // Otherwise it will still be present in the buffer.
-                    if let Some(last) = last_decoded.take() {
-                        self.buffer.bytes[..last.len()].copy_from_slice(last);
-                        self.buffer.write_mark = last.len();
-                        self.buffer.read_mark = last.len();
+                // No code left in the buffer, and no more bytes to refill the buffer.
+                if cnt == 0 {
+                    if have_yet_to_decode_data {
+                        status = Ok(LzwStatus::NoProgress);
                     }
 
-                    cha = self.buffer.fill_cscsc();
-                } else {
-                    // Restore the decoded word into the buffer.
-                    last_decoded = None;
-                    cha = self.buffer.fill_reconstruct(&self.table, new_code);
-                }
-            } else {
-                is_in_buffer = false;
-                let (target, tail) = out.split_at_mut(usize::from(required_len));
-                out = tail;
-
-                if new_code == self.next_code {
-                    // Reconstruct high.
-                    let source = match last_decoded.take() {
-                        Some(last) => last,
-                        None => &self.buffer.bytes[..self.buffer.write_mark],
-                    };
-                    cha = source[0];
-                    target[..source.len()].copy_from_slice(source);
-                    target[source.len()..][0] = source[0];
-                } else {
-                    cha = self.table.reconstruct(new_code, target);
+                    code_link = Some(deriv);
+                    break;
                 }
 
-                // A new decoded word.
-                last_decoded = Some(target);
-            }
+                debug_assert!(
+                    // When the table is full, we have a max code above the size switch.
+                    self.table.inner.len() >= MAX_ENTRIES - usize::from(self.is_tiff)
+                    // When the code size is 2 we have a bit code: (0, 1, CLS, EOF). Then the
+                    // computed next_code is 4 which already exceeds the bit width from the start.
+                    // Then we will immediately switch code size after this code.
+                    //
+                    // TODO: this is the reason for some saturating and non-sharp comparisons in
+                    // the code below. Maybe it makes sense to revisit turning this into a compile
+                    // time choice?
+                    || (self.code_buffer.code_size() == 1 && self.next_code < 4)
+                    || (self.code_buffer.code_size() == 2 && self.next_code == 4)
+                    || self.code_buffer.max_code() - Code::from(self.is_tiff) >= self.next_code,
+                    "Table: {}, code_size: {}, next_code: {}, table_condition: {}",
+                    self.table.is_full(),
+                    self.code_buffer.code_size(),
+                    self.next_code,
+                    self.code_buffer.max_code() - Code::from(self.is_tiff),
+                );
 
-            let new_link;
-            // Each newly read code creates one new code/link based on the preceding code if we
-            // have enough space to put it there.
-            if !self.table.is_full() {
-                let link = self.table.derive(&link, cha, code);
+                let mut burst_size = 0;
+                let left_before_size_switch = (self.code_buffer.max_code()
+                    - Code::from(self.is_tiff))
+                .saturating_sub(self.next_code);
 
-                if self.next_code == self.code_buffer.max_code() - Code::from(self.is_tiff)
-                    && self.code_buffer.code_size() < MAX_CODESIZE
+                // A burst is a sequence of decodes that are completely independent of each other. This
+                // is the case if neither is an end code, a clear code, or a next code, i.e. we have
+                // all of them in the decoding table and thus known their depths, and additionally if
+                // we can decode them directly into the output buffer.
+                for b in &burst[..cnt] {
+                    // We can commit the previous burst code, and will take a slice from the output
+                    // buffer. This also avoids the bounds check in the tight loop later.
+                    if burst_size > 0 {
+                        let len = burst_byte_len[burst_size - 1];
+                        let (into, tail) = out.split_at_mut(usize::from(len));
+                        target[burst_size - 1] = into;
+                        out = tail;
+                    }
+
+                    // Check that we don't overflow the code size with all codes we burst decode.
+                    burst_size += 1;
+
+                    if burst_size > usize::from(left_before_size_switch) {
+                        break;
+                    }
+
+                    let read_code = *b;
+
+                    // A burst code can't be special.
+                    if read_code == self.clear_code
+                        || read_code == self.end_code
+                        || read_code >= self.next_code
+                    {
+                        break;
+                    }
+
+                    // Read the code length and check that we can decode directly into the out slice.
+                    let len = self.table.depths[usize::from(read_code)];
+
+                    if out.len() < usize::from(len) {
+                        break;
+                    }
+
+                    // We do exactly one more code (the one being inspected in the current iteration)
+                    // after the 'burst'. When we want to break decoding precisely on the supplied
+                    // buffer, we check if this is the last code to be decoded into it.
+                    if CgC::YIELD_ON_FULL {
+                        if out.len() == usize::from(len) {
+                            break;
+                        }
+                    }
+
+                    burst_byte_len[burst_size - 1] = len;
+                }
+
+                self.code_buffer.consume_bits(burst_size as u8);
+                have_yet_to_decode_data = false;
+
+                // Note that the very last code in the burst buffer doesn't actually belong to the
+                // burst itself. TODO: sometimes it could, we just don't differentiate between the
+                // breaks and a loop end condition above. That may be a speed advantage?
+                let (&new_code, burst) = burst[..burst_size].split_last().unwrap();
+
+                // The very tight loop for restoring the actual burst. These can be reconstructed in
+                // parallel since none of them depend on a prior constructed. Only the derivation of
+                // new codes is not parallel. There are no size changes here either.
+                let burst_targets = &mut target[..burst_size - 1];
+
+                if !self.table.is_full() {
+                    self.next_code += burst_targets.len() as u16;
+                }
+
+                for ((&burst, target), byte) in
+                    burst.iter().zip(&mut *burst_targets).zip(&mut burst_byte)
                 {
-                    self.bump_code_size();
+                    *byte = self.table.reconstruct(burst, target);
                 }
 
-                self.next_code += 1;
-                new_link = link;
-            } else {
-                // It's actually quite likely that the next code will be a reset but just in case.
-                // FIXME: this path hasn't been tested very well.
-                new_link = link.clone();
-            }
+                self.table.derive_burst(&mut deriv, burst, &burst_byte[..]);
 
-            // store the information on the decoded word.
-            code_link = Some((new_code, new_link));
+                // Now handle the special codes.
+                if new_code == self.clear_code {
+                    self.reset_tables();
+                    last_decoded = None;
+                    // Restarts in the next call to the entry point.
+                    break;
+                }
 
-            // Can't make any more progress with decoding.
-            if is_in_buffer {
-                break;
+                if new_code == self.end_code {
+                    self.has_ended = true;
+                    status = Ok(LzwStatus::Done);
+                    last_decoded = None;
+                    break;
+                }
+
+                if new_code > self.next_code {
+                    status = Err(LzwError::InvalidCode);
+                    last_decoded = None;
+                    break;
+                }
+
+                let required_len = if new_code == self.next_code {
+                    self.table.depths[usize::from(deriv.code)] + 1
+                } else {
+                    self.table.depths[usize::from(new_code)]
+                };
+
+                // We need the decoded data of the new code if it is the `next_code`. This is the
+                // special case of LZW decoding that is demonstrated by `banana` (or form cScSc). In
+                // all other cases we only need the first character of the decoded data.
+                let have_next_code = new_code == self.next_code;
+
+                // Update the slice holding the last decoded word.
+                if have_next_code {
+                    // If we did not have any burst code, we still hold that slice in the buffer.
+                    if let Some(new_last) = target[..burst_size - 1].last_mut() {
+                        let slice = core::mem::replace(new_last, &mut []);
+                        last_decoded = Some(&*slice);
+                    }
+                }
+
+                let cha;
+                let is_in_buffer = usize::from(required_len) > out.len();
+                // Check if we will need to store our current state into the buffer.
+                if is_in_buffer {
+                    if have_next_code {
+                        // last_decoded will be Some if we have restored any code into the out slice.
+                        // Otherwise it will still be present in the buffer.
+                        if let Some(last) = last_decoded.take() {
+                            self.buffer.bytes[..last.len()].copy_from_slice(last);
+                            self.buffer.write_mark = last.len();
+                            self.buffer.read_mark = last.len();
+                        }
+
+                        cha = self.buffer.fill_cscsc();
+                    } else {
+                        // Restore the decoded word into the buffer.
+                        last_decoded = None;
+                        cha = self.buffer.fill_reconstruct(&self.table, new_code);
+                    }
+                } else {
+                    let (target, tail) = out.split_at_mut(usize::from(required_len));
+                    out = tail;
+
+                    if have_next_code {
+                        // Reconstruct high.
+                        let source = match last_decoded.take() {
+                            Some(last) => last,
+                            None => &self.buffer.bytes[..self.buffer.write_mark],
+                        };
+
+                        // We don't *actually* expect the unwrap to happen. Each source is at least 1
+                        // byte long. But llvm doesn't know this (too much indirect loads and cases).
+                        cha = source.get(0).map(|x| *x).unwrap_or(0);
+                        target[..source.len()].copy_from_slice(source);
+                        target[source.len()..][0] = cha;
+                    } else {
+                        cha = self.table.reconstruct(new_code, target);
+                    }
+
+                    // A new decoded word.
+                    last_decoded = Some(target);
+                }
+
+                // Each newly read code creates one new code/link based on the preceding code if we
+                // have enough space to put it there.
+                if !self.table.is_full() {
+                    self.table.derive(&deriv, cha);
+
+                    if self.next_code >= self.code_buffer.max_code() - Code::from(self.is_tiff)
+                        && self.code_buffer.code_size() < MAX_CODESIZE
+                    {
+                        self.bump_code_size();
+                    }
+
+                    self.next_code += 1;
+                }
+
+                // store the information on the decoded word.
+                code_link = Some(DerivationBase {
+                    code: new_code,
+                    first: cha,
+                });
+
+                // Can't make any more progress with decoding.
+                //
+                // We have more data buffered but not enough space to put it? We want fetch a next
+                // symbol if possible as in the case of it being a new symbol we can refer to the
+                // buffered output as the source for that symbol's meaning and do a memcpy.
+                //
+                // Since this test is after decoding at least one code, we can now check for an
+                // empty buffer and still guarantee progress when one was passed as a parameter.
+                if is_in_buffer || out.is_empty() {
+                    break;
+                }
             }
         }
 
@@ -932,6 +1129,7 @@ impl<C: CodeBuffer> Stateful for DecodeState<C> {
         if let Some(tail) = last_decoded {
             self.buffer.bytes[..tail.len()].copy_from_slice(tail);
             self.buffer.write_mark = tail.len();
+            // Mark the full buffer as having been consumed.
             self.buffer.read_mark = tail.len();
         }
 
@@ -954,7 +1152,7 @@ impl<C: CodeBuffer> Stateful for DecodeState<C> {
     }
 }
 
-impl<C: CodeBuffer> DecodeState<C> {
+impl<C: CodeBuffer, CgC: CodegenConstants> DecodeState<C, CgC> {
     fn next_symbol(&mut self, inp: &mut &[u8]) -> Option<Code> {
         self.code_buffer.next_symbol(inp)
     }
@@ -965,10 +1163,6 @@ impl<C: CodeBuffer> DecodeState<C> {
 
     fn refill_bits(&mut self, inp: &mut &[u8]) {
         self.code_buffer.refill_bits(inp)
-    }
-
-    fn get_bits(&mut self) -> Option<Code> {
-        self.code_buffer.get_bits()
     }
 }
 
@@ -992,7 +1186,15 @@ impl CodeBuffer for MsbBuffer {
             self.refill_bits(inp);
         }
 
-        self.get_bits()
+        if self.bits < self.code_size {
+            return None;
+        }
+
+        let mask = u64::from(self.code_mask);
+        let rotbuf = self.bit_buffer.rotate_left(self.code_size.into());
+        self.bit_buffer = rotbuf & !mask;
+        self.bits -= self.code_size;
+        Some((rotbuf & mask) as u16)
     }
 
     fn bump_code_size(&mut self) {
@@ -1020,16 +1222,42 @@ impl CodeBuffer for MsbBuffer {
         self.bits += new_bits;
     }
 
-    fn get_bits(&mut self) -> Option<Code> {
-        if self.bits < self.code_size {
-            return None;
+    fn peek_bits(&self, code: &mut [Code; BURST]) -> usize {
+        let mut bit_buffer = self.bit_buffer;
+        let mask = u64::from(self.code_mask);
+        let mut consumed = 0;
+        let mut cnt = 0;
+
+        for b in code {
+            let consumed_after = consumed + self.code_size;
+            if consumed_after > self.bits {
+                break;
+            }
+
+            cnt += 1;
+            consumed = consumed_after;
+
+            let rotbuf = bit_buffer.rotate_left(self.code_size.into());
+            *b = (rotbuf & mask) as u16;
+            // The read bits are 'appended' but we never interpret those appended bits.
+            bit_buffer = rotbuf;
         }
 
-        let mask = u64::from(self.code_mask);
-        let rotbuf = self.bit_buffer.rotate_left(self.code_size.into());
-        self.bit_buffer = rotbuf & !mask;
-        self.bits -= self.code_size;
-        Some((rotbuf & mask) as u16)
+        cnt
+    }
+
+    fn consume_bits(&mut self, code_cnt: u8) {
+        let bits = self.code_size * code_cnt;
+        debug_assert!(bits <= self.bits);
+
+        if bits >= self.bits {
+            self.bit_buffer = 0;
+        } else {
+            // bits < self.bits so this must be smaller than the number size.
+            self.bit_buffer = self.bit_buffer << bits;
+        }
+
+        self.bits = self.bits.wrapping_sub(bits);
     }
 
     fn max_code(&self) -> Code {
@@ -1061,7 +1289,15 @@ impl CodeBuffer for LsbBuffer {
             self.refill_bits(inp);
         }
 
-        self.get_bits()
+        if self.bits < self.code_size {
+            return None;
+        }
+
+        let mask = u64::from(self.code_mask);
+        let code = self.bit_buffer & mask;
+        self.bit_buffer >>= self.code_size;
+        self.bits -= self.code_size;
+        Some(code as u16)
     }
 
     fn bump_code_size(&mut self) {
@@ -1089,16 +1325,40 @@ impl CodeBuffer for LsbBuffer {
         self.bits += new_bits;
     }
 
-    fn get_bits(&mut self) -> Option<Code> {
-        if self.bits < self.code_size {
-            return None;
+    fn peek_bits(&self, code: &mut [Code; BURST]) -> usize {
+        let mut bit_buffer = self.bit_buffer;
+        let mask = u64::from(self.code_mask);
+        let mut consumed = 0;
+        let mut cnt = 0;
+
+        for b in code {
+            let consumed_after = consumed + self.code_size;
+            if consumed_after > self.bits {
+                break;
+            }
+
+            cnt += 1;
+            consumed = consumed_after;
+
+            *b = (bit_buffer & mask) as u16;
+            bit_buffer = bit_buffer >> self.code_size;
         }
 
-        let mask = u64::from(self.code_mask);
-        let code = self.bit_buffer & mask;
-        self.bit_buffer >>= self.code_size;
-        self.bits -= self.code_size;
-        Some(code as u16)
+        cnt
+    }
+
+    fn consume_bits(&mut self, code_cnt: u8) {
+        let bits = self.code_size * code_cnt;
+        debug_assert!(bits <= self.bits);
+
+        if bits >= self.bits {
+            self.bit_buffer = 0;
+        } else {
+            // bits < self.bits so this must be smaller than the number size.
+            self.bit_buffer = self.bit_buffer >> bits;
+        }
+
+        self.bits = self.bits.wrapping_sub(bits);
     }
 
     fn max_code(&self) -> Code {
@@ -1195,17 +1455,40 @@ impl Table {
         self.inner.len() >= MAX_ENTRIES
     }
 
-    fn derive(&mut self, from: &Link, byte: u8, prev: Code) -> Link {
-        let link = from.derive(byte, prev);
-        let depth = self.depths[usize::from(prev)] + 1;
-        self.inner.push(link.clone());
+    fn derive(&mut self, from: &DerivationBase, byte: u8) {
+        let link = from.derive(byte);
+        let depth = self.depths[usize::from(from.code)] + 1;
+        self.inner.push(link);
         self.depths.push(depth);
-        link
+    }
+
+    // Derive multiple codes in a row, where each base is guaranteed to already exist.
+    fn derive_burst(&mut self, from: &mut DerivationBase, burst: &[Code], first: &[u8]) {
+        let mut depth_of = from.code;
+        // Note that false data dependency we want to get rid of!
+        // TODO: this pushes into a Vec, maybe we can make this cleaner.
+        for &code in burst {
+            let depth = self.depths[usize::from(depth_of)] + 1;
+            self.depths.push(depth);
+            depth_of = code;
+        }
+
+        // Llvm tends to be flaky with code layout for the case of requiring an allocation. It's
+        // not clear if that can occur in practice but it relies on iterator size hint..
+        let extensions = burst.iter().zip(first);
+        self.inner.extend(extensions.map(|(&code, &first)| {
+            let link = from.derive(first);
+            from.code = code;
+            from.first = first;
+            link
+        }));
     }
 
     fn reconstruct(&self, code: Code, out: &mut [u8]) -> u8 {
         let mut code_iter = code;
         let table = &self.inner[..=usize::from(code)];
+        let first = table[usize::from(code)].first;
+
         let len = code_iter;
         for ch in out.iter_mut().rev() {
             //(code, cha) = self.table[k as usize];
@@ -1216,19 +1499,30 @@ impl Table {
             code_iter = core::cmp::min(len, entry.prev);
             *ch = entry.byte;
         }
-        out[0]
+
+        first
     }
 }
 
 impl Link {
     fn base(byte: u8) -> Self {
-        Link { prev: 0, byte }
+        Link {
+            prev: 0,
+            byte,
+            first: byte,
+        }
     }
+}
 
+impl DerivationBase {
     // TODO: this has self type to make it clear we might depend on the old in a future
     // optimization. However, that has no practical purpose right now.
-    fn derive(&self, byte: u8, prev: Code) -> Self {
-        Link { prev, byte }
+    fn derive(&self, byte: u8) -> Link {
+        Link {
+            prev: self.code,
+            byte,
+            first: self.first,
+        }
     }
 }
 

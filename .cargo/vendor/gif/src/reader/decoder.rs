@@ -1,18 +1,20 @@
-use std::borrow::Cow;
-use std::cmp;
-use std::error;
-use std::fmt;
-use std::io;
-use std::mem;
-use std::default::Default;
-use std::num::NonZeroUsize;
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
+use alloc::fmt;
+use alloc::vec::Vec;
+use core::cmp;
+use core::default::Default;
+use core::mem;
+use core::num::NonZeroUsize;
 
-use crate::Repeat;
-use crate::MemoryLimit;
+use std::error;
+use std::io;
+
 use crate::common::{AnyExtension, Block, DisposalMethod, Extension, Frame};
 use crate::reader::DecodeOptions;
+use crate::MemoryLimit;
 
-use weezl::{BitOrder, decode::Decoder as LzwDecoder, LzwError, LzwStatus};
+use weezl::{decode::Decoder as LzwDecoder, BitOrder, LzwError, LzwStatus};
 
 /// GIF palettes are RGB
 pub const PLTE_CHANNELS: usize = 3;
@@ -37,9 +39,22 @@ impl error::Error for DecodingFormatError {
     }
 }
 
-#[derive(Debug)]
 /// Decoding error.
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum DecodingError {
+    /// Failed to internally allocate a buffer of sufficient size.
+    OutOfMemory,
+    /// Allocation exceeded set memory limit
+    MemoryLimit,
+    /// Expected a decoder but none found.
+    DecoderNotFound,
+    /// Expected an end-code, but none found.
+    EndCodeNotFound,
+    /// Decoding could not complete as the reader completed prematurely.
+    UnexpectedEof,
+    /// Error encountered while decoding an LZW stream.
+    LzwError(LzwError),
     /// Returned if the image is found to be malformed.
     Format(DecodingFormatError),
     /// Wraps `std::io::Error`.
@@ -49,7 +64,7 @@ pub enum DecodingError {
 impl DecodingError {
     #[cold]
     pub(crate) fn format(err: &'static str) -> Self {
-        DecodingError::Format(DecodingFormatError {
+        Self::Format(DecodingFormatError {
             underlying: err.into(),
         })
     }
@@ -59,8 +74,14 @@ impl fmt::Display for DecodingError {
     #[cold]
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            DecodingError::Format(ref d) => d.fmt(fmt),
-            DecodingError::Io(ref err) => err.fmt(fmt),
+            Self::OutOfMemory => fmt.write_str("Out of Memory"),
+            Self::MemoryLimit => fmt.write_str("Memory limit reached"),
+            Self::DecoderNotFound => fmt.write_str("Decoder Not Found"),
+            Self::EndCodeNotFound => fmt.write_str("End-Code Not Found"),
+            Self::UnexpectedEof => fmt.write_str("Unexpected End of File"),
+            Self::LzwError(ref err) => err.fmt(fmt),
+            Self::Format(ref d) => d.fmt(fmt),
+            Self::Io(ref err) => err.fmt(fmt),
         }
     }
 }
@@ -69,30 +90,36 @@ impl error::Error for DecodingError {
     #[cold]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match *self {
-            DecodingError::Format(ref err) => Some(err),
-            DecodingError::Io(ref err) => Some(err),
+            Self::OutOfMemory => None,
+            Self::MemoryLimit => None,
+            Self::DecoderNotFound => None,
+            Self::EndCodeNotFound => None,
+            Self::UnexpectedEof => None,
+            Self::LzwError(ref err) => Some(err),
+            Self::Format(ref err) => Some(err),
+            Self::Io(ref err) => Some(err),
         }
+    }
+}
+
+impl From<LzwError> for DecodingError {
+    #[inline]
+    fn from(err: LzwError) -> Self {
+        Self::LzwError(err)
     }
 }
 
 impl From<io::Error> for DecodingError {
     #[inline]
     fn from(err: io::Error) -> Self {
-        DecodingError::Io(err)
-    }
-}
-
-impl From<io::ErrorKind> for DecodingError {
-    #[cold]
-    fn from(err: io::ErrorKind) -> Self {
-        DecodingError::Io(io::Error::from(err))
+        Self::Io(err)
     }
 }
 
 impl From<DecodingFormatError> for DecodingError {
     #[inline]
     fn from(err: DecodingFormatError) -> Self {
-        DecodingError::Format(err)
+        Self::Format(err)
     }
 }
 
@@ -118,28 +145,21 @@ pub enum Decoded {
     GlobalPalette(Box<[u8]>),
     /// Index of the background color in the global palette.
     BackgroundColor(u8),
-    /// Loop count is known
-    Repetitions(Repeat),
     /// Palette and optional `Application` extension have been parsed,
     /// reached frame data.
     HeaderEnd,
     /// The start of a block.
     /// `BlockStart(Block::Trailer)` is the very last decode event
     BlockStart(Block),
-    /// Decoded a sub-block. More sub-block are available.
+    /// Decoded a sub-block.
     ///
-    /// Indicates the label of the extension which might be unknown. A label of `0` is used when
-    /// the sub block does not belong to an extension.
-    ///
-    /// Call `last_ext()` to get the data
-    SubBlockFinished(AnyExtension),
-    /// Decoded the last (or only) sub-block of a block.
-    ///
-    /// Indicates the label of the extension which might be unknown. A label of `0` is used when
-    /// the sub block does not belong to an extension.
-    ///
-    /// Call `last_ext()` to get the data
-    BlockFinished(AnyExtension),
+    /// Call `last_ext_sub_block()` to get the sub-block data. It won't be available after this event.
+    SubBlock {
+        /// An ext label of `0` is used when the sub block does not belong to an extension.
+        ext: AnyExtension,
+        /// if true, then no more sub-blocks are available in this block.
+        is_last: bool,
+    },
     /// Decoded all information of the next frame, except the image data.
     ///
     /// The returned frame does **not** contain any owned image data.
@@ -157,17 +177,18 @@ pub enum Decoded {
 /// Internal state of the GIF decoder
 #[derive(Debug, Copy, Clone)]
 enum State {
-    Magic(u8, [u8; 6]),
-    U16Byte1(U16Value, u8),
-    U16(U16Value),
-    Byte(ByteValue),
+    Magic,
+    ScreenDescriptor,
+    ImageBlockStart,
     GlobalPalette(usize),
     BlockStart(u8),
     BlockEnd,
-    ExtensionBlock(AnyExtension),
+    ExtensionBlockStart,
+    /// Resets ext.data
+    ExtensionDataSubBlockStart(usize),
     /// Collects data in ext.data
-    ExtensionDataBlock(usize),
-    ApplicationExtension,
+    ExtensionDataSubBlock(usize),
+    ExtensionBlockEnd,
     LocalPalette(usize),
     LzwInit(u8),
     /// Decompresses LZW
@@ -181,41 +202,11 @@ use self::State::*;
 
 use super::converter::PixelConverter;
 
-/// U16 values that may occur in a GIF image
-#[derive(Debug, Copy, Clone)]
-enum U16Value {
-    /// Logical screen descriptor width
-    ScreenWidth,
-    /// Logical screen descriptor height
-    ScreenHeight,
-    /// Delay time
-    Delay,
-    /// Left frame offset
-    ImageLeft,
-    /// Top frame offset
-    ImageTop,
-    /// Frame width
-    ImageWidth,
-    /// Frame height
-    ImageHeight,
-}
-
-/// Single byte screen descriptor values
-#[derive(Debug, Copy, Clone)]
-enum ByteValue {
-    GlobalFlags,
-    Background { global_flags: u8 },
-    AspectRatio { global_flags: u8 },
-    ControlFlags,
-    ImageFlags,
-    TransparentIdx,
-    CodeSize,
-}
-
 /// Decoder for `Frame::make_lzw_pre_encoded`
 pub struct FrameDecoder {
     lzw_reader: LzwReader,
     pixel_converter: PixelConverter,
+    memory_limit: MemoryLimit,
 }
 
 impl FrameDecoder {
@@ -225,7 +216,8 @@ impl FrameDecoder {
     pub fn new(options: DecodeOptions) -> Self {
         Self {
             lzw_reader: LzwReader::new(options.check_for_end_code),
-            pixel_converter: PixelConverter::new(options.color_output, options.memory_limit),
+            pixel_converter: PixelConverter::new(options.color_output),
+            memory_limit: options.memory_limit.clone(),
         }
     }
 
@@ -240,7 +232,9 @@ impl FrameDecoder {
     /// If you get an error about invalid min code size, the buffer was probably pixels, not compressed data.
     #[inline]
     pub fn decode_lzw_encoded_frame(&mut self, frame: &mut Frame<'_>) -> Result<(), DecodingError> {
-        let pixel_bytes = self.pixel_converter.check_buffer_size(frame)?;
+        let pixel_bytes = self
+            .pixel_converter
+            .check_buffer_size(frame, &self.memory_limit)?;
         let mut vec = vec![0; pixel_bytes];
         self.decode_lzw_encoded_frame_into_buffer(frame, &mut vec)?;
         frame.buffer = Cow::Owned(vec);
@@ -251,19 +245,22 @@ impl FrameDecoder {
     /// Converts into the given buffer. It must be [`buffer_size()`] bytes large.
     ///
     /// Pixels are always deinterlaced, so update `frame.interlaced` afterwards if you're putting the buffer back into the frame.
-    pub fn decode_lzw_encoded_frame_into_buffer(&mut self, frame: &Frame<'_>, buf: &mut [u8]) -> Result<(), DecodingError> {
+    pub fn decode_lzw_encoded_frame_into_buffer(
+        &mut self,
+        frame: &Frame<'_>,
+        buf: &mut [u8],
+    ) -> Result<(), DecodingError> {
         let (&min_code_size, mut data) = frame.buffer.split_first().unwrap_or((&2, &[]));
         self.lzw_reader.reset(min_code_size)?;
         let lzw_reader = &mut self.lzw_reader;
-        self.pixel_converter.read_into_buffer(frame, buf, &mut move |out| {
-            loop {
-                let (bytes_read, bytes_written) = lzw_reader.decode_bytes(data, out)?;
-                data = &data.get(bytes_read..).unwrap_or_default();
-                if bytes_written > 0 || bytes_read == 0 || data.is_empty() {
-                    return Ok(bytes_written)
+        self.pixel_converter
+            .read_into_buffer(frame, buf, &mut move |out| loop {
+                let (bytes_read, bytes_written, status) = lzw_reader.decode_bytes(data, out)?;
+                data = data.get(bytes_read..).unwrap_or_default();
+                if bytes_written > 0 || matches!(status, LzwStatus::NoProgress) {
+                    return Ok(bytes_written);
                 }
-            }
-        })?;
+            })?;
         Ok(())
     }
 
@@ -307,7 +304,10 @@ impl LzwReader {
             self.min_code_size = min_code_size;
             self.decoder = Some(LzwDecoder::new(BitOrder::Lsb, min_code_size));
         } else {
-            self.decoder.as_mut().ok_or_else(|| DecodingError::format("bad state"))?.reset();
+            self.decoder
+                .as_mut()
+                .ok_or_else(|| DecodingError::format("bad state"))?
+                .reset();
         }
 
         Ok(())
@@ -317,29 +317,43 @@ impl LzwReader {
         self.decoder.as_ref().map_or(true, |e| e.has_ended())
     }
 
-    pub fn decode_bytes(&mut self, lzw_data: &[u8], decode_buffer: &mut OutputBuffer<'_>) -> io::Result<(usize, usize)> {
-        let decoder = self.decoder.as_mut().ok_or(io::ErrorKind::Unsupported)?;
+    pub fn decode_bytes(
+        &mut self,
+        lzw_data: &[u8],
+        decode_buffer: &mut OutputBuffer<'_>,
+    ) -> Result<(usize, usize, LzwStatus), DecodingError> {
+        let decoder = self
+            .decoder
+            .as_mut()
+            .ok_or(DecodingError::DecoderNotFound)?;
 
-        let decode_buffer = match decode_buffer {
-            OutputBuffer::Slice(buf) => &mut **buf,
-            OutputBuffer::None => &mut [],
-            OutputBuffer::Vec(_) => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+        let (status, consumed_in, consumed_out) = match decode_buffer {
+            OutputBuffer::Slice(buf) => {
+                let decoded = decoder.decode_bytes(lzw_data, buf);
+                (decoded.status, decoded.consumed_in, decoded.consumed_out)
+            }
+            OutputBuffer::None => {
+                let decoded = decoder.decode_bytes(lzw_data, &mut []);
+                (decoded.status, decoded.consumed_in, decoded.consumed_out)
+            }
+            OutputBuffer::Vec(buf) => {
+                let decoded = decoder.into_vec(buf).decode(lzw_data);
+                (decoded.status, decoded.consumed_in, decoded.consumed_out)
+            }
         };
 
-        let decoded = decoder.decode_bytes(lzw_data, decode_buffer);
-
-        match decoded.status {
-            Ok(LzwStatus::Done | LzwStatus::Ok) => {},
-            Ok(LzwStatus::NoProgress) => {
+        let status = match status? {
+            ok @ LzwStatus::Done | ok @ LzwStatus::Ok => ok,
+            ok @ LzwStatus::NoProgress => {
                 if self.check_for_end_code {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "no end code in lzw stream"));
+                    return Err(DecodingError::EndCodeNotFound);
                 }
-            },
-            Err(err @ LzwError::InvalidCode) => {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+
+                ok
             }
-        }
-        Ok((decoded.consumed_in, decoded.consumed_out))
+        };
+
+        Ok((consumed_in, consumed_out, status))
     }
 }
 
@@ -348,6 +362,9 @@ impl LzwReader {
 /// To just get GIF frames, use [`crate::Decoder`] instead.
 pub struct StreamingDecoder {
     state: State,
+    /// Input bytes are collected here if `update` got `buf` smaller than the minimum required
+    internal_buffer: [u8; 9],
+    unused_internal_buffer_len: u8,
     lzw_reader: LzwReader,
     skip_frame_decoding: bool,
     check_frame_consistency: bool,
@@ -357,7 +374,6 @@ pub struct StreamingDecoder {
     width: u16,
     height: u16,
     global_color_table: Vec<u8>,
-    background_color: [u8; 4],
     /// ext buffer
     ext: ExtensionData,
     /// Frame data
@@ -378,7 +394,6 @@ pub enum Version {
 struct ExtensionData {
     id: AnyExtension,
     data: Vec<u8>,
-    is_block_end: bool,
 }
 
 /// Destination to write to for `StreamingDecoder::update`
@@ -391,24 +406,27 @@ pub enum OutputBuffer<'a> {
     None,
 }
 
-impl<'a> OutputBuffer<'a> {
-    fn append(&mut self, buf: &[u8], memory_limit: &MemoryLimit) -> Result<(usize, usize), DecodingError> {
+impl OutputBuffer<'_> {
+    fn append(
+        &mut self,
+        buf: &[u8],
+        memory_limit: &MemoryLimit,
+    ) -> Result<(usize, usize), DecodingError> {
         let (consumed, copied) = match self {
             OutputBuffer::Slice(slice) => {
                 let len = cmp::min(buf.len(), slice.len());
                 slice[..len].copy_from_slice(&buf[..len]);
                 (len, len)
-            },
+            }
             OutputBuffer::Vec(vec) => {
                 let vec: &mut Vec<u8> = vec;
                 let len = buf.len();
-                memory_limit.check_size(vec.len() + len)?;
-                vec.try_reserve(len).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                memory_limit.try_reserve(vec, len)?;
                 if vec.capacity() - vec.len() >= len {
                     vec.extend_from_slice(buf);
                 }
                 (len, len)
-            },
+            }
             // It's valid that bytes are discarded. For example,
             // when using next_frame_info() with skip_frame_decoding to only get metadata.
             OutputBuffer::None => (buf.len(), 0),
@@ -420,14 +438,16 @@ impl<'a> OutputBuffer<'a> {
 impl StreamingDecoder {
     /// Creates a new streaming decoder
     #[must_use]
-    pub fn new() -> StreamingDecoder {
+    pub fn new() -> Self {
         let options = DecodeOptions::new();
         Self::with_options(&options)
     }
 
     pub(crate) fn with_options(options: &DecodeOptions) -> Self {
-        StreamingDecoder {
-            state: Magic(0, [0; 6]),
+        Self {
+            internal_buffer: [0; 9],
+            unused_internal_buffer_len: 0,
+            state: Magic,
             lzw_reader: LzwReader::new(options.check_for_end_code),
             skip_frame_decoding: options.skip_frame_decoding,
             check_frame_consistency: options.check_frame_consistency,
@@ -437,11 +457,9 @@ impl StreamingDecoder {
             width: 0,
             height: 0,
             global_color_table: Vec::new(),
-            background_color: [0, 0, 0, 0xFF],
             ext: ExtensionData {
                 id: AnyExtension(0),
                 data: Vec::with_capacity(256), // 0xFF + 1 byte length
-                is_block_end: true,
             },
             current: None,
             header_end_reached: false,
@@ -452,8 +470,8 @@ impl StreamingDecoder {
     ///
     /// Returns the number of bytes consumed from the input buffer
     /// and the last decoding result.
-    pub fn update<'a>(
-        &'a mut self,
+    pub fn update(
+        &mut self,
         mut buf: &[u8],
         write_into: &mut OutputBuffer<'_>,
     ) -> Result<(usize, Decoded), DecodingError> {
@@ -462,19 +480,20 @@ impl StreamingDecoder {
             let (bytes, decoded) = self.next_state(buf, write_into)?;
             buf = buf.get(bytes..).unwrap_or_default();
             match decoded {
-                Decoded::Nothing => {},
+                Decoded::Nothing => {}
                 result => {
-                    return Ok((len-buf.len(), result));
-                },
+                    return Ok((len - buf.len(), result));
+                }
             };
         }
         Ok((len - buf.len(), Decoded::Nothing))
     }
 
-    /// Returns the data of the last extension that has been decoded.
+    /// Data of the last extension sub block that has been decoded.
+    /// You need to concatenate all subblocks together to get the overall block content.
     #[must_use]
-    pub fn last_ext(&self) -> (AnyExtension, &[u8], bool) {
-        (self.ext.id, &self.ext.data, self.ext.is_block_end)
+    pub fn last_ext_sub_block(&mut self) -> &[u8] {
+        &self.ext.data
     }
 
     /// Current frame info as a mutable ref.
@@ -494,7 +513,9 @@ impl StreamingDecoder {
     /// Current frame info as a mutable ref.
     #[inline(always)]
     fn try_current_frame(&mut self) -> Result<&mut Frame<'static>, DecodingError> {
-        self.current.as_mut().ok_or_else(|| DecodingError::format("bad state"))
+        self.current
+            .as_mut()
+            .ok_or_else(|| DecodingError::format("bad state"))
     }
 
     /// Width of the image
@@ -519,7 +540,11 @@ impl StreamingDecoder {
     }
 
     #[inline]
-    fn next_state(&mut self, buf: &[u8], write_into: &mut OutputBuffer<'_>) -> Result<(usize, Decoded), DecodingError> {
+    fn next_state(
+        &mut self,
+        buf: &[u8],
+        write_into: &mut OutputBuffer<'_>,
+    ) -> Result<(usize, Decoded), DecodingError> {
         macro_rules! goto (
             ($n:expr, $state:expr) => ({
                 self.state = $state;
@@ -539,114 +564,117 @@ impl StreamingDecoder {
             })
         );
 
-        let b = *buf.get(0).ok_or(io::ErrorKind::UnexpectedEof)?;
+        macro_rules! ensure_min_length_buffer (
+            ($required:expr) => ({
+                let required: usize = $required;
+                if buf.len() >= required && self.unused_internal_buffer_len == 0 {
+                    (required, &buf[..required])
+                } else {
+                    let has = usize::from(self.unused_internal_buffer_len);
+                    let mut consumed = 0;
+                    if has < required {
+                        let to_copy = buf.len().min(required - has);
+                        let new_len = has + to_copy;
+                        self.internal_buffer[has .. new_len].copy_from_slice(&buf[..to_copy]);
+                        consumed += to_copy;
+                        if new_len < required {
+                            self.unused_internal_buffer_len = new_len as u8;
+                            return Ok((consumed, Decoded::Nothing));
+                        } else {
+                            self.unused_internal_buffer_len = 0;
+                        }
+                    }
+                    (consumed, &self.internal_buffer[..required])
+                }
+            })
+        );
+
+        let b = *buf.first().ok_or(DecodingError::UnexpectedEof)?;
 
         match self.state {
-            Magic(i, mut version) => if i < 6 {
-                version[i as usize] = b;
-                goto!(Magic(i+1, version))
-            } else if &version[..3] == b"GIF" {
-                self.version = match &version[3..] {
-                    b"87a" => Version::V87a,
-                    b"89a" => Version::V89a,
-                    _ => return Err(DecodingError::format("malformed GIF header"))
+            Magic => {
+                let (consumed, version) = ensure_min_length_buffer!(6);
+
+                self.version = match version {
+                    b"GIF87a" => Version::V87a,
+                    b"GIF89a" => Version::V89a,
+                    _ => return Err(DecodingError::format("malformed GIF header")),
                 };
-                goto!(U16Byte1(U16Value::ScreenWidth, b))
-            } else {
-                Err(DecodingError::format("malformed GIF header"))
-            },
-            Byte(value) => {
-                use self::ByteValue::*;
-                match value {
-                    GlobalFlags => {
-                        goto!(Byte(Background { global_flags: b }))
-                    },
-                    Background { global_flags } => {
-                        goto!(
-                            Byte(AspectRatio { global_flags }),
-                            emit Decoded::BackgroundColor(b)
-                        )
-                    },
-                    AspectRatio { global_flags } => {
-                        let global_table = global_flags & 0x80 != 0;
-                        let table_size = if global_table {
-                            let table_size = PLTE_CHANNELS * (1 << ((global_flags & 0b111) + 1) as usize);
-                            self.global_color_table.try_reserve_exact(table_size).map_err(|_| io::ErrorKind::OutOfMemory)?;
-                            table_size
-                        } else {
-                            0usize
-                        };
-                        goto!(GlobalPalette(table_size))
-                    },
-                    ControlFlags => {
-                        self.ext.data.push(b);
-                        let frame = self.try_current_frame()?;
-                        let control_flags = b;
-                        if control_flags & 1 != 0 {
-                            // Set to Some(...), gets overwritten later
-                            frame.transparent = Some(0);
-                        }
-                        frame.needs_user_input =
-                            control_flags & 0b10 != 0;
-                        frame.dispose = match DisposalMethod::from_u8(
-                            (control_flags & 0b11100) >> 2
-                        ) {
-                            Some(method) => method,
-                            None => DisposalMethod::Any
-                        };
-                        goto!(U16(U16Value::Delay))
-                    }
-                    TransparentIdx => {
-                        self.ext.data.push(b);
-                        if let Some(ref mut idx) = self.try_current_frame()?.transparent {
-                            *idx = b;
-                        }
-                        goto!(ExtensionDataBlock(0))
-                    }
-                    ImageFlags => {
-                        let local_table = (b & 0b1000_0000) != 0;
-                        let interlaced = (b & 0b0100_0000) != 0;
-                        let table_size = b & 0b0000_0111;
-                        let check_frame_consistency = self.check_frame_consistency;
-                        let (width, height) = (self.width, self.height);
 
-                        let frame = self.try_current_frame()?;
+                goto!(consumed, ScreenDescriptor)
+            }
+            ScreenDescriptor => {
+                let (consumed, desc) = ensure_min_length_buffer!(7);
 
-                        frame.interlaced = interlaced;
-                        if check_frame_consistency {
-                            // Consistency checks.
-                            if width.checked_sub(frame.width) < Some(frame.left)
-                                || height.checked_sub(frame.height) < Some(frame.top)
-                            {
-                                return Err(DecodingError::format("frame descriptor is out-of-bounds"))
-                            }
-                        }
+                self.width = u16::from_le_bytes(desc[..2].try_into().unwrap());
+                self.height = u16::from_le_bytes(desc[2..4].try_into().unwrap());
+                let global_flags = desc[4];
+                let background_color = desc[5];
 
-                        if local_table {
-                            let entries = PLTE_CHANNELS * (1 << (table_size + 1));
-                            let mut pal = Vec::new();
-                            pal.try_reserve_exact(entries).map_err(|_| io::ErrorKind::OutOfMemory)?;
-                            frame.palette = Some(pal);
-                            goto!(LocalPalette(entries))
-                        } else {
-                            goto!(Byte(CodeSize))
-                        }
+                let global_table = global_flags & 0x80 != 0;
+                let table_size = if global_table {
+                    let table_size = PLTE_CHANNELS * (1 << ((global_flags & 0b111) + 1) as usize);
+                    self.global_color_table
+                        .try_reserve_exact(table_size)
+                        .map_err(|_| DecodingError::OutOfMemory)?;
+                    table_size
+                } else {
+                    0usize
+                };
+
+                goto!(
+                    consumed,
+                    GlobalPalette(table_size),
+                    emit Decoded::BackgroundColor(background_color)
+                )
+            }
+            ImageBlockStart => {
+                let (consumed, header) = ensure_min_length_buffer!(9);
+
+                let frame = self
+                    .current
+                    .as_mut()
+                    .ok_or_else(|| DecodingError::format("bad state"))?;
+                frame.left = u16::from_le_bytes(header[..2].try_into().unwrap());
+                frame.top = u16::from_le_bytes(header[2..4].try_into().unwrap());
+                frame.width = u16::from_le_bytes(header[4..6].try_into().unwrap());
+                frame.height = u16::from_le_bytes(header[6..8].try_into().unwrap());
+
+                let flags = header[8];
+                frame.interlaced = (flags & 0b0100_0000) != 0;
+
+                if self.check_frame_consistency {
+                    // Consistency checks.
+                    if self.width.checked_sub(frame.width) < Some(frame.left)
+                        || self.height.checked_sub(frame.height) < Some(frame.top)
+                    {
+                        return Err(DecodingError::format("frame descriptor is out-of-bounds"));
                     }
-                    CodeSize => goto!(LzwInit(b)),
+                }
+
+                let local_table = (flags & 0b1000_0000) != 0;
+                if local_table {
+                    let table_size = flags & 0b0000_0111;
+                    let pal_len = PLTE_CHANNELS * (1 << (table_size + 1));
+                    frame
+                        .palette
+                        .get_or_insert_with(Vec::new)
+                        .try_reserve_exact(pal_len)
+                        .map_err(|_| DecodingError::OutOfMemory)?;
+                    goto!(consumed, LocalPalette(pal_len))
+                } else {
+                    goto!(consumed, LocalPalette(0))
                 }
             }
             GlobalPalette(left) => {
-                let n = cmp::min(left, buf.len());
+                // the global_color_table is guaranteed to have the exact capacity required
                 if left > 0 {
-                    self.global_color_table.extend_from_slice(&buf[..n]);
+                    let n = cmp::min(left, buf.len());
+                    if n <= self.global_color_table.capacity() - self.global_color_table.len() {
+                        self.global_color_table.extend_from_slice(&buf[..n]);
+                    }
                     goto!(n, GlobalPalette(left - n))
                 } else {
-                    let idx = self.background_color[0];
-                    match self.global_color_table.chunks_exact(PLTE_CHANNELS).nth(idx as usize) {
-                        Some(chunk) => self.background_color[..PLTE_CHANNELS]
-                            .copy_from_slice(&chunk[..PLTE_CHANNELS]),
-                        None => self.background_color[0] = 0
-                    }
                     goto!(BlockStart(b), emit Decoded::GlobalPalette(
                         mem::take(&mut self.global_color_table).into_boxed_slice()
                     ))
@@ -661,10 +689,16 @@ impl StreamingDecoder {
                 match Block::from_u8(type_) {
                     Some(Block::Image) => {
                         self.add_frame();
-                        goto!(U16Byte1(U16Value::ImageLeft, b), emit Decoded::BlockStart(Block::Image))
+                        goto!(0, ImageBlockStart, emit Decoded::BlockStart(Block::Image))
                     }
                     Some(Block::Extension) => {
-                        goto!(ExtensionBlock(AnyExtension(b)), emit Decoded::BlockStart(Block::Extension))
+                        self.ext.id = AnyExtension(b);
+                        if !self.allow_unknown_blocks && self.ext.id.into_known().is_none() {
+                            return Err(DecodingError::format(
+                                "unknown extension block encountered",
+                            ));
+                        }
+                        goto!(ExtensionBlockStart)
                     }
                     Some(Block::Trailer) => {
                         // The `Trailer` is the final state, and isn't reachable without extraneous data after the end of file
@@ -672,13 +706,21 @@ impl StreamingDecoder {
                     }
                     None => {
                         if self.allow_unknown_blocks {
-                            goto!(ExtensionDataBlock(b as usize))
+                            self.ext.id = AnyExtension(0);
+                            goto!(0, ExtensionBlockStart)
                         } else {
                             Err(DecodingError::format("unknown block type encountered"))
                         }
                     }
                 }
-            },
+            }
+            ExtensionBlockStart => {
+                goto!(ExtensionDataSubBlockStart(b as usize), emit Decoded::BlockStart(Block::Extension))
+            }
+            ExtensionBlockEnd => {
+                self.ext.data.clear();
+                goto!(0, BlockEnd)
+            }
             BlockEnd => {
                 if b == Block::Trailer as u8 {
                     // can't consume yet, because the trailer is not a real block,
@@ -688,60 +730,35 @@ impl StreamingDecoder {
                     goto!(BlockStart(b))
                 }
             }
-            ExtensionBlock(id) => {
-                use Extension::*;
-                self.ext.id = id;
+            ExtensionDataSubBlockStart(sub_block_len) => {
                 self.ext.data.clear();
-                self.ext.data.push(b);
-                if let Some(ext) = Extension::from_u8(id.0) {
-                    match ext {
-                        Control => {
-                            goto!(self.read_control_extension(b)?)
-                        }
-                        Text | Comment | Application => {
-                            goto!(ExtensionDataBlock(b as usize))
-                        }
-                    }
-                } else {
-                    Err(DecodingError::format("unknown block type encountered"))
-                }
+                goto!(0, ExtensionDataSubBlock(sub_block_len))
             }
-            ExtensionDataBlock(left) => {
+            ExtensionDataSubBlock(left) => {
                 if left > 0 {
                     let n = cmp::min(left, buf.len());
-                    self.memory_limit.check_size(self.ext.data.len() + n)?;
-                    self.ext.data.try_reserve(n).map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                    self.ext.data.extend_from_slice(&buf[..n]);
-                    goto!(n, ExtensionDataBlock(left - n))
-                } else if b == 0 {
-                    self.ext.is_block_end = true;
-                    if self.ext.id.into_known() == Some(Extension::Application) {
-                        goto!(0, ApplicationExtension, emit Decoded::BlockFinished(self.ext.id))
-                    } else {
-                        goto!(BlockEnd, emit Decoded::BlockFinished(self.ext.id))
+                    let needs_to_grow =
+                        n > self.ext.data.capacity().wrapping_sub(self.ext.data.len());
+                    if needs_to_grow {
+                        return Err(DecodingError::OutOfMemory);
                     }
+                    self.ext.data.extend_from_slice(&buf[..n]);
+                    goto!(n, ExtensionDataSubBlock(left - n))
+                } else if b == 0 {
+                    if self.ext.id.into_known() == Some(Extension::Control) {
+                        self.read_control_extension()?;
+                    }
+                    goto!(ExtensionBlockEnd, emit Decoded::SubBlock { ext: self.ext.id, is_last: true })
                 } else {
-                    self.ext.is_block_end = false;
-                    goto!(ExtensionDataBlock(b as usize), emit Decoded::SubBlockFinished(self.ext.id))
-                }
-            }
-            ApplicationExtension => {
-                debug_assert_eq!(0, b);
-                // the parser removes sub-block lenghts, so app name and data are concatenated
-                if self.ext.data.len() >= 15 && &self.ext.data[1..13] == b"NETSCAPE2.0\x01" {
-                    let repeat = &self.ext.data[13..15];
-                    let repeat = u16::from(repeat[0]) | u16::from(repeat[1]) << 8;
-                    goto!(BlockEnd, emit Decoded::Repetitions(if repeat == 0 { Repeat::Infinite } else { Repeat::Finite(repeat) }))
-                } else {
-                    goto!(BlockEnd)
+                    goto!(ExtensionDataSubBlockStart(b as usize), emit Decoded::SubBlock { ext: self.ext.id, is_last: false })
                 }
             }
             LocalPalette(left) => {
-                let n = cmp::min(left, buf.len());
                 if left > 0 {
+                    let n = cmp::min(left, buf.len());
                     let src = &buf[..n];
                     if let Some(pal) = self.try_current_frame()?.palette.as_mut() {
-                        // capacity has already been reserved in ImageFlags
+                        // capacity has already been reserved in ImageBlockStart
                         if pal.capacity() - pal.len() >= src.len() {
                             pal.extend_from_slice(src);
                         }
@@ -781,10 +798,11 @@ impl StreamingDecoder {
                         return goto!(n, DecodeSubBlock(left - n), emit Decoded::Nothing);
                     }
 
-                    let (mut consumed, bytes_len) = self.lzw_reader.decode_bytes(&buf[..n], write_into)?;
+                    let (mut consumed, bytes_len, status) =
+                        self.lzw_reader.decode_bytes(&buf[..n], write_into)?;
 
                     // skip if can't make progress (decode would fail if check_for_end_code was set)
-                    if consumed == 0 && bytes_len == 0 {
+                    if matches!(status, LzwStatus::NoProgress) {
                         consumed = n;
                     }
 
@@ -794,21 +812,22 @@ impl StreamingDecoder {
                         Decoded::Nothing
                     };
                     goto!(consumed, DecodeSubBlock(left - consumed), emit decoded)
-                }  else if b != 0 { // decode next sub-block
+                } else if b != 0 {
+                    // decode next sub-block
                     goto!(DecodeSubBlock(b as usize))
                 } else {
-                    let (_, bytes_len) = self.lzw_reader.decode_bytes(&[], write_into)?;
+                    let (_, bytes_len, status) = self.lzw_reader.decode_bytes(&[], write_into)?;
 
                     if let Some(bytes_len) = NonZeroUsize::new(bytes_len) {
                         goto!(0, DecodeSubBlock(0), emit Decoded::BytesDecoded(bytes_len))
+                    } else if matches!(status, LzwStatus::Ok) {
+                        goto!(0, DecodeSubBlock(0), emit Decoded::Nothing)
+                    } else if matches!(status, LzwStatus::Done) {
+                        goto!(0, FrameDecoded)
                     } else {
                         goto!(0, FrameDecoded)
                     }
                 }
-            }
-            U16(next) => goto!(U16Byte1(next, b)),
-            U16Byte1(next, value) => {
-                goto!(self.read_second_byte(next, value, b)?)
             }
             FrameDecoded => {
                 // end of image data reached
@@ -820,50 +839,22 @@ impl StreamingDecoder {
         }
     }
 
-    fn read_second_byte(&mut self, next: U16Value, value: u8, b: u8) -> Result<State, DecodingError> {
-        use self::U16Value::*;
-        let value = (u16::from(b) << 8) | u16::from(value);
-        Ok(match (next, value) {
-            (ScreenWidth, width) => {
-                self.width = width;
-                U16(U16Value::ScreenHeight)
-            },
-            (ScreenHeight, height) => {
-                self.height = height;
-                Byte(ByteValue::GlobalFlags)
-            },
-            (Delay, delay) => {
-                self.try_current_frame()?.delay = delay;
-                self.ext.data.push(value as u8);
-                self.ext.data.push(b);
-                Byte(ByteValue::TransparentIdx)
-            },
-            (ImageLeft, left) => {
-                self.try_current_frame()?.left = left;
-                U16(U16Value::ImageTop)
-            },
-            (ImageTop, top) => {
-                self.try_current_frame()?.top = top;
-                U16(U16Value::ImageWidth)
-            },
-            (ImageWidth, width) => {
-                self.try_current_frame()?.width = width;
-                U16(U16Value::ImageHeight)
-            },
-            (ImageHeight, height) => {
-                self.try_current_frame()?.height = height;
-                Byte(ByteValue::ImageFlags)
-            }
-        })
-    }
-
-    fn read_control_extension(&mut self, b: u8) -> Result<State, DecodingError> {
-        self.add_frame();
-        self.ext.data.push(b);
-        if b != 4 {
+    fn read_control_extension(&mut self) -> Result<(), DecodingError> {
+        if self.ext.data.len() != 4 {
             return Err(DecodingError::format("control extension has wrong length"));
         }
-        Ok(Byte(ByteValue::ControlFlags))
+        let control = &self.ext.data;
+
+        let frame = self.current.get_or_insert_with(Frame::default);
+        let control_flags = control[0];
+        frame.needs_user_input = control_flags & 0b10 != 0;
+        frame.dispose = match DisposalMethod::from_u8((control_flags & 0b11100) >> 2) {
+            Some(method) => method,
+            None => DisposalMethod::Any,
+        };
+        frame.delay = u16::from_le_bytes(control[1..3].try_into().unwrap());
+        frame.transparent = (control_flags & 1 != 0).then_some(control[3]);
+        Ok(())
     }
 
     fn add_frame(&mut self) {
@@ -875,5 +866,5 @@ impl StreamingDecoder {
 
 #[test]
 fn error_cast() {
-    let _ : Box<dyn error::Error> = DecodingError::format("testing").into();
+    let _: Box<dyn error::Error> = DecodingError::format("testing").into();
 }

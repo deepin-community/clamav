@@ -4,20 +4,21 @@
 //!
 //! ## The decoder
 //!
-//! The most important types for decoding purposes are [`Decoder`](struct.Decoder.html) and
-//! [`Reader`](struct.Reader.html). They both wrap a `std::io::Read`.
-//! `Decoder` serves as a builder for `Reader`. Calling `Decoder::read_info` reads from the `Read` until the
+//! The most important types for decoding purposes are [`Decoder`] and
+//! [`Reader`]. They both wrap a [`std::io::Read`].
+//! `Decoder` serves as a builder for `Reader`. Calling [`Decoder::read_info`] reads from the `Read` until the
 //! image data is reached.
 //!
 //! ### Using the decoder
 //! ```
 //! use std::fs::File;
+//! use std::io::BufReader;
 //! // The decoder is a build for reader and can be used to set various decoding options
 //! // via `Transformations`. The default output transformation is `Transformations::IDENTITY`.
-//! let decoder = png::Decoder::new(File::open("tests/pngsuite/basi0g01.png").unwrap());
+//! let decoder = png::Decoder::new(BufReader::new(File::open("tests/pngsuite/basi0g01.png").unwrap()));
 //! let mut reader = decoder.read_info().unwrap();
 //! // Allocate the output buffer.
-//! let mut buf = vec![0; reader.output_buffer_size()];
+//! let mut buf = vec![0; reader.output_buffer_size().unwrap()];
 //! // Read the next frame. An APNG might contain multiple frames.
 //! let info = reader.next_frame(&mut buf).unwrap();
 //! // Grab the bytes of the image.
@@ -58,11 +59,13 @@
 //! ```
 //!
 
-#![cfg_attr(feature = "unstable", feature(portable_simd))]
 #![forbid(unsafe_code)]
-
-#[macro_use]
-extern crate bitflags;
+// Silence certain clippy warnings until our MSRV is higher.
+//
+// The #[default] attribute was stabilized in Rust 1.62.0.
+#![allow(clippy::derivable_impls)]
+// IIUC format args capture was stabilized in Rust 1.58.1.
+#![allow(clippy::uninlined_format_args)]
 
 mod adam7;
 pub mod chunk;
@@ -74,12 +77,17 @@ mod srgb;
 pub mod text_metadata;
 mod traits;
 
-pub use crate::common::*;
-pub use crate::decoder::{
-    DecodeOptions, Decoded, Decoder, DecodingError, Limits, OutputInfo, Reader, StreamingDecoder,
+pub use crate::adam7::{
+    expand_pass as expand_interlaced_row, expand_pass_splat as splat_interlaced_row,
 };
+
+pub use crate::adam7::{Adam7Info, Adam7Variant};
+pub use crate::common::*;
+pub use crate::decoder::stream::{DecodeOptions, Decoded, DecodingError, StreamingDecoder};
+pub use crate::decoder::{Decoder, InterlaceInfo, InterlacedRow, Limits, OutputInfo, Reader};
+pub use crate::decoder::{UnfilterBuf, UnfilterRegion};
 pub use crate::encoder::{Encoder, EncodingError, StreamWriter, Writer};
-pub use crate::filter::{AdaptiveFilterType, FilterType};
+pub use crate::filter::Filter;
 
 #[cfg(test)]
 pub(crate) mod test_utils;

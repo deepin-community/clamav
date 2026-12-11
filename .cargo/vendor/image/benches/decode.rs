@@ -67,6 +67,8 @@ fn load_all(c: &mut Criterion) {
                 "hpredict_packbits.tiff",
                 "mandrill.tiff",
                 "rgb-3c-16b.tiff",
+                "rgb32f_bw.tiff",
+                "rgb32f_color.tiff",
             ],
             format: ImageFormat::Tiff,
         },
@@ -96,7 +98,7 @@ fn bench_load(c: &mut Criterion, def: &BenchDef) {
         group.bench_function(file_name.to_owned(), |b| {
             b.iter(|| {
                 image::load_from_memory_with_format(&buf, def.format).unwrap();
-            })
+            });
         });
     }
 }

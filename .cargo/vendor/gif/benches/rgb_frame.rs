@@ -1,13 +1,11 @@
-use std::fs;
+use std::{fs, io};
 
 use criterion::{Criterion, Throughput};
 use gif::{Encoder, Frame, Repeat};
-use png;
 
 const DIR: &str = "benches/samples";
 
-fn main()
-{
+fn main() {
     let mut c = Criterion::default().configure_from_args();
     let mut group = c.benchmark_group("rgb_frame");
 
@@ -21,11 +19,11 @@ fn main()
 
         let mut reader = {
             let input = fs::File::open(&path).unwrap();
-            let decoder = png::Decoder::new(input);
+            let decoder = png::Decoder::new(io::BufReader::new(input));
             decoder.read_info().unwrap()
         };
 
-        let mut buf = vec![0; reader.output_buffer_size()];
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
 
         let (w, h, size) = {
@@ -37,20 +35,18 @@ fn main()
         group
             .sample_size(50)
             .throughput(Throughput::Bytes(size as u64))
-            .bench_function(path.file_name().unwrap().to_str().unwrap(),
-                |b| {
-                match info.color_type {
-                    png::ColorType::Rgb => b.iter(|| {
-                        Frame::from_rgb_speed(w, h, &mut buf[..size], 30)
-                    }),
-                    png::ColorType::Rgba => b.iter(|| {
-                        Frame::from_rgba_speed(w, h, &mut buf[..size], 30)
-                    }),
-                    c => {
-                        println!("Image has wrong color type: {:?}", c);
+            .bench_function(
+                path.file_name().unwrap().to_str().unwrap(),
+                |b| match info.color_type {
+                    png::ColorType::Rgb => b.iter(|| Frame::from_rgb_speed(w, h, &buf[..size], 30)),
+                    png::ColorType::Rgba => {
+                        b.iter(|| Frame::from_rgba_speed(w, h, &mut buf[..size], 30))
                     }
-                }
-            });
+                    c => {
+                        println!("Image has wrong color type: {c:?}");
+                    }
+                },
+            );
 
         // actually write the image as a singe frame gif... while MSE can be used
         // for quality check, it might not be as good as visual inspection
@@ -61,7 +57,7 @@ fn main()
         encoder.set_repeat(Repeat::Finite(0)).unwrap();
 
         let frame = match info.color_type {
-            png::ColorType::Rgb => Frame::from_rgb(w, h, &mut buf[..size]),
+            png::ColorType::Rgb => Frame::from_rgb(w, h, &buf[..size]),
             png::ColorType::Rgba => Frame::from_rgba(w, h, &mut buf[..size]),
             _ => continue,
         };

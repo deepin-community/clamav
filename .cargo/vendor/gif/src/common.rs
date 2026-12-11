@@ -1,12 +1,14 @@
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+
 #[cfg(feature = "color_quant")]
-use std::collections::{HashMap, HashSet};
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// Disposal method
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DisposalMethod {
-    /// StreamingDecoder is not required to take any action.
+    /// `StreamingDecoder` is not required to take any action.
     Any = 0,
     /// Do not dispose.
     Keep = 1,
@@ -19,12 +21,12 @@ pub enum DisposalMethod {
 impl DisposalMethod {
     /// Converts `u8` to `Option<Self>`
     #[must_use]
-    pub fn from_u8(n: u8) -> Option<DisposalMethod> {
+    pub const fn from_u8(n: u8) -> Option<Self> {
         match n {
-            0 => Some(DisposalMethod::Any),
-            1 => Some(DisposalMethod::Keep),
-            2 => Some(DisposalMethod::Background),
-            3 => Some(DisposalMethod::Previous),
+            0 => Some(Self::Any),
+            1 => Some(Self::Keep),
+            2 => Some(Self::Background),
+            3 => Some(Self::Previous),
             _ => None,
         }
     }
@@ -54,11 +56,11 @@ pub enum Block {
 impl Block {
     /// Converts `u8` to `Option<Self>`
     #[must_use]
-    pub fn from_u8(n: u8) -> Option<Block> {
+    pub const fn from_u8(n: u8) -> Option<Self> {
         match n {
-            0x2C => Some(Block::Image),
-            0x21 => Some(Block::Extension),
-            0x3B => Some(Block::Trailer),
+            0x2C => Some(Self::Image),
+            0x21 => Some(Self::Extension),
+            0x3B => Some(Self::Trailer),
             _ => None,
         }
     }
@@ -105,26 +107,26 @@ pub enum Extension {
 impl AnyExtension {
     /// Decode the label as a known extension.
     #[must_use]
-    pub fn into_known(self) -> Option<Extension> {
+    pub const fn into_known(self) -> Option<Extension> {
         Extension::from_u8(self.0)
     }
 }
 
 impl From<Extension> for AnyExtension {
     fn from(ext: Extension) -> Self {
-        AnyExtension(ext as u8)
+        Self(ext as u8)
     }
 }
 
 impl Extension {
     /// Converts `u8` to a `Extension` if it is known.
     #[must_use]
-    pub fn from_u8(n: u8) -> Option<Extension> {
+    pub const fn from_u8(n: u8) -> Option<Self> {
         match n {
-            0x01 => Some(Extension::Text),
-            0xF9 => Some(Extension::Control),
-            0xFE => Some(Extension::Comment),
-            0xFF => Some(Extension::Application),
+            0x01 => Some(Self::Text),
+            0xF9 => Some(Self::Control),
+            0xFE => Some(Self::Comment),
+            0xFF => Some(Self::Application),
             _ => None,
         }
     }
@@ -158,8 +160,8 @@ pub struct Frame<'a> {
     pub buffer: Cow<'a, [u8]>,
 }
 
-impl<'a> Default for Frame<'a> {
-    fn default() -> Frame<'a> {
+impl Default for Frame<'_> {
+    fn default() -> Self {
         Frame {
             delay: 0,
             dispose: DisposalMethod::Keep,
@@ -189,7 +191,8 @@ impl Frame<'static> {
     /// # Panics:
     /// *   If the length of pixels does not equal `width * height * 4`.
     #[cfg(feature = "color_quant")]
-    pub fn from_rgba(width: u16, height: u16, pixels: &mut [u8]) -> Frame<'static> {
+    #[track_caller]
+    pub fn from_rgba(width: u16, height: u16, pixels: &mut [u8]) -> Self {
         Frame::from_rgba_speed(width, height, pixels, 1)
     }
 
@@ -208,13 +211,25 @@ impl Frame<'static> {
     /// *   If the length of pixels does not equal `width * height * 4`.
     /// *   If `speed < 1` or `speed > 30`
     #[cfg(feature = "color_quant")]
-    pub fn from_rgba_speed(width: u16, height: u16, pixels: &mut [u8], speed: i32) -> Frame<'static> {
+    #[track_caller]
+    pub fn from_rgba_speed(width: u16, height: u16, pixels: &mut [u8], speed: i32) -> Self {
         assert_eq!(width as usize * height as usize * 4, pixels.len(), "Too much or too little pixel data for the given width and height to create a GIF Frame");
-        assert!(speed >= 1 && speed <= 30, "speed needs to be in the range [1, 30]");
-        let mut transparent = None;
+        assert!(
+            speed >= 1 && speed <= 30,
+            "speed needs to be in the range [1, 30]"
+        );
+        let mut transparent: Option<[u8; 4]> = None;
         for pix in pixels.chunks_exact_mut(4) {
             if pix[3] != 0 {
                 pix[3] = 0xFF;
+                continue;
+            }
+
+            if let Some([r, g, b, a]) = transparent {
+                pix[0] = r;
+                pix[1] = g;
+                pix[2] = b;
+                pix[3] = a;
             } else {
                 transparent = Some([pix[0], pix[1], pix[2], pix[3]]);
             }
@@ -222,7 +237,7 @@ impl Frame<'static> {
 
         // Attempt to build a palette of all colors. If we go over 256 colors,
         // switch to the NeuQuant algorithm.
-        let mut colors: HashSet<(u8, u8, u8, u8)> = HashSet::new();
+        let mut colors: BTreeSet<(u8, u8, u8, u8)> = BTreeSet::new();
         for pixel in pixels.chunks_exact(4) {
             if colors.insert((pixel[0], pixel[1], pixel[2], pixel[3])) && colors.len() > 256 {
                 // > 256 colours, let's use NeuQuant.
@@ -231,7 +246,12 @@ impl Frame<'static> {
                 return Frame {
                     width,
                     height,
-                    buffer: Cow::Owned(pixels.chunks_exact(4).map(|pix| nq.index_of(pix) as u8).collect()),
+                    buffer: Cow::Owned(
+                        pixels
+                            .chunks_exact(4)
+                            .map(|pix| nq.index_of(pix) as u8)
+                            .collect(),
+                    ),
                     palette: Some(nq.color_map_rgb()),
                     transparent: transparent.map(|t| nq.index_of(&t) as u8),
                     ..Frame::default()
@@ -242,20 +262,118 @@ impl Frame<'static> {
         // Palette size <= 256 elements, we can build an exact palette.
         let mut colors_vec: Vec<(u8, u8, u8, u8)> = colors.into_iter().collect();
         colors_vec.sort_unstable();
-        let palette = colors_vec.iter().flat_map(|&(r, g, b, _a)| [r, g, b]).collect();
-        let colors_lookup: HashMap<(u8, u8, u8, u8), u8> = colors_vec.into_iter().zip(0..=255).collect();
+        let palette = colors_vec
+            .iter()
+            .flat_map(|&(r, g, b, _a)| [r, g, b])
+            .collect();
+        let colors_lookup: BTreeMap<(u8, u8, u8, u8), u8> =
+            colors_vec.into_iter().zip(0..=255).collect();
 
-        let index_of = | pixel: &[u8] |
-            colors_lookup.get(&(pixel[0], pixel[1], pixel[2], pixel[3])).copied().unwrap_or(0);
+        let index_of = |pixel: &[u8]| {
+            colors_lookup
+                .get(&(pixel[0], pixel[1], pixel[2], pixel[3]))
+                .copied()
+                .unwrap_or(0)
+        };
 
-        return Frame {
+        Frame {
             width,
             height,
             buffer: Cow::Owned(pixels.chunks_exact(4).map(index_of).collect()),
             palette: Some(palette),
             transparent: transparent.map(|t| index_of(&t)),
             ..Frame::default()
+        }
+    }
+
+    /// Creates a frame from pixels in LumaAlpha format (grayscale pixels with transparency).
+    ///
+    /// This is a lossy method. The `gif` format does not support arbitrary alpha but only a 1-bit
+    /// transparency mask per pixel. Any non-zero alpha value will be interpreted as a fully opaque
+    /// pixel. The least used color will be used to indicate alpha and replace with the closest other color
+    /// in the image. Different frames have independent palettes.
+    ///
+    /// # Panics:
+    /// *   If the length of pixels does not equal `width * height * 2`.
+    pub fn from_grayscale_with_alpha(width: u16, height: u16, pixels: &[u8]) -> Self {
+        assert_eq!(width as usize * height as usize * 2, pixels.len(), "Too much or too little pixel data for the given width and height to create a GIF Frame");
+
+        // Input is in LumaA format.
+        // Count the occurrences of all the colors, then pick the least common color as alpha.
+        let mut num_transparent_pixels: u32 = 0;
+        let mut color_frequencies: [u32; 256] = [0; 256];
+        for pixel in pixels.chunks_exact(2) {
+            let color = pixel[0];
+            let alpha = pixel[1];
+            // do not count colors in fully transparent pixels
+            if alpha == 0 {
+                num_transparent_pixels += 1;
+            } else {
+                color_frequencies[color as usize] += 1;
+            }
+        }
+
+        let grayscale_palette: Vec<u8> = (0..=255).flat_map(|i| [i, i, i]).collect();
+
+        // If there were no fully transparent pixels, do not allocate a color to transparency in the GIF
+        // and return immediately with the generic grayscale palette
+        if num_transparent_pixels == 0 {
+            let stripped_alpha: Vec<u8> = pixels.chunks_exact(2).map(|pixel| pixel[0]).collect();
+            return Frame {
+                width,
+                height,
+                buffer: Cow::Owned(stripped_alpha),
+                palette: Some(grayscale_palette),
+                transparent: None,
+                ..Frame::default()
+            };
+        }
+
+        // Choose the color that will be our alpha color
+        let least_used_color = color_frequencies
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, &value)| value)
+            .map(|(index, _)| index as u8)
+            .expect("input slice is empty");
+
+        // pick the less used color out of the neighbours as the replacement color
+        let replacement_color = if least_used_color == 255 {
+            254
+        } else if least_used_color == 0 {
+            1
+        } else if color_frequencies[(least_used_color - 1) as usize]
+            < color_frequencies[(least_used_color + 1) as usize]
+        {
+            least_used_color - 1
+        } else {
+            least_used_color + 1
         };
+
+        // Strip alpha and replace fully transparent pixels with the chosen color
+        let paletted: Vec<u8> = pixels
+            .chunks_exact(2)
+            .map(|pixel| {
+                let color = pixel[0];
+                let alpha = pixel[1];
+                if alpha == 0 {
+                    least_used_color
+                } else if color == least_used_color {
+                    replacement_color
+                } else {
+                    color
+                }
+            })
+            .collect();
+
+        Frame {
+            width,
+            height,
+            buffer: Cow::Owned(paletted),
+            palette: Some(grayscale_palette),
+            transparent: Some(least_used_color),
+            ..Frame::default()
+        }
     }
 
     /// Creates a frame from a palette and indexed pixels.
@@ -263,11 +381,25 @@ impl Frame<'static> {
     /// # Panics:
     /// *   If the length of pixels does not equal `width * height`.
     /// *   If the length of palette > `256 * 3`.
-    pub fn from_palette_pixels(width: u16, height: u16, pixels: impl Into<Vec<u8>>, palette: impl Into<Vec<u8>>, transparent: Option<u8>) -> Frame<'static> {
+    #[track_caller]
+    pub fn from_palette_pixels(
+        width: u16,
+        height: u16,
+        pixels: impl Into<Vec<u8>>,
+        palette: impl Into<Vec<u8>>,
+        transparent: Option<u8>,
+    ) -> Self {
         let pixels = pixels.into();
         let palette = palette.into();
-        assert_eq!(width as usize * height as usize, pixels.len(), "Too many or too little pixels for the given width and height to create a GIF Frame");
-        assert!(palette.len() <= 256*3, "Too many palette values to create a GIF Frame");
+        assert_eq!(
+            width as usize * height as usize,
+            pixels.len(),
+            "Too many or too little pixels for the given width and height to create a GIF Frame"
+        );
+        assert!(
+            palette.len() <= 256 * 3,
+            "Too many palette values to create a GIF Frame"
+        );
 
         Frame {
             width,
@@ -283,14 +415,24 @@ impl Frame<'static> {
     ///
     /// # Panics:
     /// *   If the length of pixels does not equal `width * height`.
-    pub fn from_indexed_pixels(width: u16, height: u16, pixels: impl Into<Vec<u8>>, transparent: Option<u8>) -> Frame<'static> {
+    #[track_caller]
+    pub fn from_indexed_pixels(
+        width: u16,
+        height: u16,
+        pixels: impl Into<Vec<u8>>,
+        transparent: Option<u8>,
+    ) -> Self {
         let pixels = pixels.into();
-        assert_eq!(width as usize * height as usize, pixels.len(), "Too many or too little pixels for the given width and height to create a GIF Frame");
+        assert_eq!(
+            width as usize * height as usize,
+            pixels.len(),
+            "Too many or too little pixels for the given width and height to create a GIF Frame"
+        );
 
         Frame {
             width,
             height,
-            buffer: Cow::Owned(pixels.clone()),
+            buffer: Cow::Owned(pixels),
             palette: None,
             transparent,
             ..Frame::default()
@@ -309,7 +451,8 @@ impl Frame<'static> {
     /// *   If the length of pixels does not equal `width * height * 3`.
     #[cfg(feature = "color_quant")]
     #[must_use]
-    pub fn from_rgb(width: u16, height: u16, pixels: &[u8]) -> Frame<'static> {
+    #[track_caller]
+    pub fn from_rgb(width: u16, height: u16, pixels: &[u8]) -> Self {
         Frame::from_rgb_speed(width, height, pixels, 1)
     }
 
@@ -329,10 +472,12 @@ impl Frame<'static> {
     /// *   If `speed < 1` or `speed > 30`
     #[cfg(feature = "color_quant")]
     #[must_use]
-    pub fn from_rgb_speed(width: u16, height: u16, pixels: &[u8], speed: i32) -> Frame<'static> {
+    #[track_caller]
+    pub fn from_rgb_speed(width: u16, height: u16, pixels: &[u8], speed: i32) -> Self {
         assert_eq!(width as usize * height as usize * 3, pixels.len(), "Too much or too little pixel data for the given width and height to create a GIF Frame");
         let mut vec: Vec<u8> = Vec::new();
-        vec.try_reserve_exact(pixels.len() + width as usize * height as usize).expect("OOM");
+        vec.try_reserve_exact(pixels.len() + width as usize * height as usize)
+            .expect("OOM");
         for v in pixels.chunks_exact(3) {
             vec.extend_from_slice(&[v[0], v[1], v[2], 0xFF]);
         }
@@ -352,8 +497,8 @@ impl Frame<'static> {
             width: self.width,
             height: self.height,
             interlaced: self.interlaced,
-            palette: std::mem::take(&mut self.palette),
-            buffer: std::mem::replace(&mut self.buffer, Cow::Borrowed(&[])),
+            palette: core::mem::take(&mut self.palette),
+            buffer: core::mem::replace(&mut self.buffer, Cow::Borrowed(&[])),
         }
     }
 }
@@ -365,6 +510,6 @@ impl Frame<'static> {
 // Changing .zip(0_u8..) to .zip(0_u8..=255) fixes this issue.
 fn rgba_speed_avoid_panic_256_colors() {
     let side = 16;
-    let pixel_data: Vec<u8> = (0..=255).map(|a| vec![a, a, a]).flatten().collect();
+    let pixel_data: Vec<u8> = (0..=255).flat_map(|a| [a, a, a]).collect();
     let _ = Frame::from_rgb(side, side, &pixel_data);
 }

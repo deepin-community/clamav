@@ -1,179 +1,61 @@
 use core::convert::TryInto;
 
-use crate::common::BytesPerPixel;
-
-/// SIMD helpers for `fn unfilter`
-///
-/// TODO(https://github.com/rust-lang/rust/issues/86656): Stop gating this module behind the
-/// "unstable" feature of the `png` crate.  This should be possible once the "portable_simd"
-/// feature of Rust gets stabilized.
-#[cfg(feature = "unstable")]
-mod simd {
-    use std::simd::cmp::{SimdOrd, SimdPartialEq};
-    use std::simd::num::{SimdInt, SimdUint};
-    use std::simd::{u8x4, u8x8, LaneCount, Simd, SupportedLaneCount};
-
-    /// This is an equivalent of the `PaethPredictor` function from
-    /// [the spec](http://www.libpng.org/pub/png/spec/1.2/PNG-Filters.html#Filter-type-4-Paeth)
-    /// except that it simultaenously calculates the predictor for all SIMD lanes.
-    /// Mapping between parameter names and pixel positions can be found in
-    /// [a diagram here](https://www.w3.org/TR/png/#filter-byte-positions).
-    ///
-    /// Examples of how different pixel types may be represented as multiple SIMD lanes:
-    /// - RGBA => 4 lanes of `i16x4` contain R, G, B, A
-    /// - RGB  => 4 lanes of `i16x4` contain R, G, B, and a ignored 4th value
-    ///
-    /// The SIMD algorithm below is based on [`libpng`](https://github.com/glennrp/libpng/blob/f8e5fa92b0e37ab597616f554bee254157998227/intel/filter_sse2_intrinsics.c#L261-L280).
-    fn paeth_predictor<const N: usize>(
-        a: Simd<i16, N>,
-        b: Simd<i16, N>,
-        c: Simd<i16, N>,
-    ) -> Simd<i16, N>
-    where
-        LaneCount<N>: SupportedLaneCount,
-    {
-        let pa = b - c; // (p-a) == (a+b-c - a) == (b-c)
-        let pb = a - c; // (p-b) == (a+b-c - b) == (a-c)
-        let pc = pa + pb; // (p-c) == (a+b-c - c) == (a+b-c-c) == (b-c)+(a-c)
-
-        let pa = pa.abs();
-        let pb = pb.abs();
-        let pc = pc.abs();
-
-        let smallest = pc.simd_min(pa.simd_min(pb));
-
-        // Paeth algorithm breaks ties favoring a over b over c, so we execute the following
-        // lane-wise selection:
-        //
-        //     if smalest == pa
-        //         then select a
-        //         else select (if smallest == pb then select b else select c)
-        smallest
-            .simd_eq(pa)
-            .select(a, smallest.simd_eq(pb).select(b, c))
-    }
-
-    /// Memory of previous pixels (as needed to unfilter `FilterType::Paeth`).
-    /// See also https://www.w3.org/TR/png/#filter-byte-positions
-    #[derive(Default)]
-    struct PaethState<const N: usize>
-    where
-        LaneCount<N>: SupportedLaneCount,
-    {
-        /// Previous pixel in the previous row.
-        c: Simd<i16, N>,
-
-        /// Previous pixel in the current row.
-        a: Simd<i16, N>,
-    }
-
-    /// Mutates `x` as needed to unfilter `FilterType::Paeth`.
-    ///
-    /// `b` is the current pixel in the previous row.  `x` is the current pixel in the current row.
-    /// See also https://www.w3.org/TR/png/#filter-byte-positions
-    fn paeth_step<const N: usize>(state: &mut PaethState<N>, b: Simd<u8, N>, x: &mut Simd<u8, N>)
-    where
-        LaneCount<N>: SupportedLaneCount,
-    {
-        // Storing the inputs.
-        let b = b.cast::<i16>();
-
-        // Calculating the new value of the current pixel.
-        let predictor = paeth_predictor(state.a, b, state.c);
-        *x += predictor.cast::<u8>();
-
-        // Preparing for the next step.
-        state.c = b;
-        state.a = x.cast::<i16>();
-    }
-
-    fn load3(src: &[u8]) -> u8x4 {
-        u8x4::from_array([src[0], src[1], src[2], 0])
-    }
-
-    fn store3(src: u8x4, dest: &mut [u8]) {
-        dest[0..3].copy_from_slice(&src.to_array()[0..3])
-    }
-
-    /// Undoes `FilterType::Paeth` for `BytesPerPixel::Three`.
-    pub fn unfilter_paeth3(mut prev_row: &[u8], mut curr_row: &mut [u8]) {
-        debug_assert_eq!(prev_row.len(), curr_row.len());
-        debug_assert_eq!(prev_row.len() % 3, 0);
-
-        let mut state = PaethState::<4>::default();
-        while prev_row.len() >= 4 {
-            // `u8x4` requires working with `[u8;4]`, but we can just load and ignore the first
-            // byte from the next triple.  This optimization technique mimics the algorithm found
-            // in
-            // https://github.com/glennrp/libpng/blob/f8e5fa92b0e37ab597616f554bee254157998227/intel/filter_sse2_intrinsics.c#L130-L131
-            let b = u8x4::from_slice(prev_row);
-            let mut x = u8x4::from_slice(curr_row);
-
-            paeth_step(&mut state, b, &mut x);
-
-            // We can speculate that writing 4 bytes might be more efficient (just as with using
-            // `u8x4::from_slice` above), but we can't use that here, because we can't clobber the
-            // first byte of the next pixel in the `curr_row`.
-            store3(x, curr_row);
-
-            prev_row = &prev_row[3..];
-            curr_row = &mut curr_row[3..];
-        }
-        // Can't use `u8x4::from_slice` for the last `[u8;3]`.
-        let b = load3(prev_row);
-        let mut x = load3(curr_row);
-        paeth_step(&mut state, b, &mut x);
-        store3(x, curr_row);
-    }
-
-    fn load6(src: &[u8]) -> u8x8 {
-        u8x8::from_array([src[0], src[1], src[2], src[3], src[4], src[5], 0, 0])
-    }
-
-    fn store6(src: u8x8, dest: &mut [u8]) {
-        dest[0..6].copy_from_slice(&src.to_array()[0..6])
-    }
-
-    /// Undoes `FilterType::Paeth` for `BytesPerPixel::Six`.
-    pub fn unfilter_paeth6(mut prev_row: &[u8], mut curr_row: &mut [u8]) {
-        debug_assert_eq!(prev_row.len(), curr_row.len());
-        debug_assert_eq!(prev_row.len() % 6, 0);
-
-        let mut state = PaethState::<8>::default();
-        while prev_row.len() >= 8 {
-            // `u8x8` requires working with `[u8;8]`, but we can just load and ignore the first two
-            // bytes from the next pixel.  This optimization technique mimics the algorithm found
-            // in
-            // https://github.com/glennrp/libpng/blob/f8e5fa92b0e37ab597616f554bee254157998227/intel/filter_sse2_intrinsics.c#L130-L131
-            let b = u8x8::from_slice(prev_row);
-            let mut x = u8x8::from_slice(curr_row);
-
-            paeth_step(&mut state, b, &mut x);
-
-            // We can speculate that writing 8 bytes might be more efficient (just as with using
-            // `u8x8::from_slice` above), but we can't use that here, because we can't clobber the
-            // first bytes of the next pixel in the `curr_row`.
-            store6(x, curr_row);
-
-            prev_row = &prev_row[6..];
-            curr_row = &mut curr_row[6..];
-        }
-        // Can't use `u8x8::from_slice` for the last `[u8;6]`.
-        let b = load6(prev_row);
-        let mut x = load6(curr_row);
-        paeth_step(&mut state, b, &mut x);
-        store6(x, curr_row);
-    }
-}
+use crate::{common::BytesPerPixel, Compression};
 
 /// The byte level filter applied to scanlines to prepare them for compression.
 ///
 /// Compression in general benefits from repetitive data. The filter is a content-aware method of
 /// compressing the range of occurring byte values to help the compression algorithm. Note that
 /// this does not operate on pixels but on raw bytes of a scanline.
+///
+/// Details on how each filter works can be found in the [PNG Book](http://www.libpng.org/pub/png/book/chapter09.html).
+///
+/// The default filter is `Adaptive`, which uses heuristics to select the best filter for every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Filter {
+    NoFilter,
+    Sub,
+    Up,
+    Avg,
+    Paeth,
+    Adaptive,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Filter::Adaptive
+    }
+}
+
+impl From<RowFilter> for Filter {
+    fn from(value: RowFilter) -> Self {
+        match value {
+            RowFilter::NoFilter => Filter::NoFilter,
+            RowFilter::Sub => Filter::Sub,
+            RowFilter::Up => Filter::Up,
+            RowFilter::Avg => Filter::Avg,
+            RowFilter::Paeth => Filter::Paeth,
+        }
+    }
+}
+
+impl Filter {
+    pub(crate) fn from_simple(compression: Compression) -> Self {
+        match compression {
+            Compression::NoCompression => Filter::NoFilter, // with no DEFLATE filtering would only waste time
+            Compression::Fastest => Filter::Up, // pairs well with FdeflateUltraFast, producing much smaller files while being very fast
+            Compression::Fast => Filter::Adaptive,
+            Compression::Balanced => Filter::Adaptive,
+            Compression::High => Filter::Adaptive,
+        }
+    }
+}
+
+/// Unlike the public [Filter], does not include the "Adaptive" option
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum FilterType {
+pub(crate) enum RowFilter {
     NoFilter = 0,
     Sub = 1,
     Up = 2,
@@ -181,47 +63,40 @@ pub enum FilterType {
     Paeth = 4,
 }
 
-impl Default for FilterType {
+impl Default for RowFilter {
     fn default() -> Self {
-        FilterType::Sub
+        RowFilter::Up
     }
 }
 
-impl FilterType {
-    /// u8 -> Self. Temporary solution until Rust provides a canonical one.
-    pub fn from_u8(n: u8) -> Option<FilterType> {
+impl RowFilter {
+    pub fn from_u8(n: u8) -> Option<Self> {
         match n {
-            0 => Some(FilterType::NoFilter),
-            1 => Some(FilterType::Sub),
-            2 => Some(FilterType::Up),
-            3 => Some(FilterType::Avg),
-            4 => Some(FilterType::Paeth),
+            0 => Some(Self::NoFilter),
+            1 => Some(Self::Sub),
+            2 => Some(Self::Up),
+            3 => Some(Self::Avg),
+            4 => Some(Self::Paeth),
             _ => None,
+        }
+    }
+
+    pub fn from_method(strat: Filter) -> Option<Self> {
+        match strat {
+            Filter::NoFilter => Some(Self::NoFilter),
+            Filter::Sub => Some(Self::Sub),
+            Filter::Up => Some(Self::Up),
+            Filter::Avg => Some(Self::Avg),
+            Filter::Paeth => Some(Self::Paeth),
+            Filter::Adaptive => None,
         }
     }
 }
 
-/// The filtering method for preprocessing scanline data before compression.
-///
-/// Adaptive filtering performs additional computation in an attempt to maximize
-/// the compression of the data. [`NonAdaptive`] filtering is the default.
-///
-/// [`NonAdaptive`]: enum.AdaptiveFilterType.html#variant.NonAdaptive
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum AdaptiveFilterType {
-    Adaptive,
-    NonAdaptive,
-}
-
-impl Default for AdaptiveFilterType {
-    fn default() -> Self {
-        AdaptiveFilterType::NonAdaptive
-    }
-}
-
-fn filter_paeth_decode(a: u8, b: u8, c: u8) -> u8 {
-    // Decoding seems to optimize better with this algorithm
+fn filter_paeth(a: u8, b: u8, c: u8) -> u8 {
+    // On ARM this algorithm performs much better than the one above adapted from stb,
+    // and this is the better-studied algorithm we've always used here,
+    // so we default to it on all non-x86 platforms.
     let pa = (i16::from(b) - i16::from(c)).abs();
     let pb = (i16::from(a) - i16::from(c)).abs();
     let pc = ((i16::from(a) - i16::from(c)) + (i16::from(b) - i16::from(c))).abs();
@@ -240,7 +115,24 @@ fn filter_paeth_decode(a: u8, b: u8, c: u8) -> u8 {
     out
 }
 
-fn filter_paeth(a: u8, b: u8, c: u8) -> u8 {
+fn filter_paeth_stbi(a: u8, b: u8, c: u8) -> u8 {
+    // Decoding optimizes better with this algorithm than with `filter_paeth`
+    //
+    // This formulation looks very different from the reference in the PNG spec, but is
+    // actually equivalent and has favorable data dependencies and admits straightforward
+    // generation of branch-free code, which helps performance significantly.
+    //
+    // Adapted from public domain PNG implementation:
+    // https://github.com/nothings/stb/blob/5c205738c191bcb0abc65c4febfa9bd25ff35234/stb_image.h#L4657-L4668
+    let thresh = i16::from(c) * 3 - (i16::from(a) + i16::from(b));
+    let lo = a.min(b);
+    let hi = a.max(b);
+    let t0 = if hi as i16 <= thresh { lo } else { c };
+    let t1 = if thresh <= lo as i16 { hi } else { t0 };
+    t1
+}
+
+fn filter_paeth_fpnge(a: u8, b: u8, c: u8) -> u8 {
     // This is an optimized version of the paeth filter from the PNG specification, proposed by
     // Luca Versari for [FPNGE](https://www.lucaversari.it/FJXL_and_FPNGE.pdf). It operates
     // entirely on unsigned 8-bit quantities, making it more conducive to vectorization.
@@ -282,12 +174,12 @@ fn filter_paeth(a: u8, b: u8, c: u8) -> u8 {
 }
 
 pub(crate) fn unfilter(
-    mut filter: FilterType,
+    mut filter: RowFilter,
     tbpp: BytesPerPixel,
     previous: &[u8],
     current: &mut [u8],
 ) {
-    use self::FilterType::*;
+    use self::RowFilter::*;
 
     // If the previous row is empty, then treat it as if it were filled with zeros.
     if previous.is_empty() {
@@ -298,6 +190,9 @@ pub(crate) fn unfilter(
         }
     }
 
+    // Auto-vectorization notes
+    // ========================
+    //
     // [2023/01 @okaneco] - Notes on optimizing decoding filters
     //
     // Links:
@@ -378,6 +273,27 @@ pub(crate) fn unfilter(
     // array operations and performing them component-wise may unlock previously
     // unavailable optimizations from the compiler, even when using the
     // `chunks_exact` methods for their potential auto-vectorization benefits.
+    //
+    // `std::simd` notes
+    // =================
+    //
+    // In the past we have experimented with `std::simd` for unfiltering.  This
+    // experiment was removed in https://github.com/image-rs/image-png/pull/585
+    // because:
+    //
+    // * The crate's microbenchmarks showed that `std::simd` didn't have a
+    //   significant advantage over auto-vectorization for most filters, except
+    //   for Paeth unfiltering - see
+    //   https://github.com/image-rs/image-png/pull/414#issuecomment-1736655668
+    // * In the crate's microbenchmarks `std::simd` seemed to help with Paeth
+    //   unfiltering only on x86/x64, with mixed results on ARM - see
+    //   https://github.com/image-rs/image-png/pull/539#issuecomment-2512748043
+    // * In Chromium end-to-end microbenchmarks `std::simd` either didn't help
+    //   or resulted in a small regression (as measured on x64).  See
+    //   https://crrev.com/c/6090592.
+    // * Field trial data from some "real world" scenarios shows that
+    //   performance can be quite good without relying on `std::simd` - see
+    //   https://github.com/image-rs/image-png/discussions/562#discussioncomment-13303307
     match filter {
         NoFilter => {}
         Sub => match tbpp {
@@ -616,7 +532,15 @@ pub(crate) fn unfilter(
                 }
             }
         },
+        #[allow(unreachable_code)]
         Paeth => {
+            // Select the fastest Paeth filter implementation based on the target architecture.
+            let filter_paeth_decode = if cfg!(target_arch = "x86_64") {
+                filter_paeth_stbi
+            } else {
+                filter_paeth
+            };
+
             // Paeth filter pixels:
             // C B D
             // A X
@@ -650,37 +574,58 @@ pub(crate) fn unfilter(
                     }
                 }
                 BytesPerPixel::Three => {
-                    #[cfg(feature = "unstable")]
-                    simd::unfilter_paeth3(previous, current);
+                    let mut a_bpp = [0; 3];
+                    let mut c_bpp = [0; 3];
 
-                    #[cfg(not(feature = "unstable"))]
+                    let mut previous = &previous[..previous.len() / 3 * 3];
+                    let current_len = current.len();
+                    let mut current = &mut current[..current_len / 3 * 3];
+
+                    while let ([c0, c1, c2, c_rest @ ..], [p0, p1, p2, p_rest @ ..]) =
+                        (current, previous)
                     {
-                        let mut a_bpp = [0; 3];
-                        let mut c_bpp = [0; 3];
-                        for (chunk, b_bpp) in
-                            current.chunks_exact_mut(3).zip(previous.chunks_exact(3))
-                        {
-                            let new_chunk = [
-                                chunk[0].wrapping_add(filter_paeth_decode(
-                                    a_bpp[0], b_bpp[0], c_bpp[0],
-                                )),
-                                chunk[1].wrapping_add(filter_paeth_decode(
-                                    a_bpp[1], b_bpp[1], c_bpp[1],
-                                )),
-                                chunk[2].wrapping_add(filter_paeth_decode(
-                                    a_bpp[2], b_bpp[2], c_bpp[2],
-                                )),
-                            ];
-                            *TryInto::<&mut [u8; 3]>::try_into(chunk).unwrap() = new_chunk;
-                            a_bpp = new_chunk;
-                            c_bpp = b_bpp.try_into().unwrap();
-                        }
+                        current = c_rest;
+                        previous = p_rest;
+
+                        *c0 = c0.wrapping_add(filter_paeth_decode(a_bpp[0], *p0, c_bpp[0]));
+                        *c1 = c1.wrapping_add(filter_paeth_decode(a_bpp[1], *p1, c_bpp[1]));
+                        *c2 = c2.wrapping_add(filter_paeth_decode(a_bpp[2], *p2, c_bpp[2]));
+
+                        a_bpp = [*c0, *c1, *c2];
+                        c_bpp = [*p0, *p1, *p2];
                     }
                 }
                 BytesPerPixel::Four => {
+                    // Using the `simd` module here has no effect on Linux
+                    // and appears to regress performance on Windows, so we don't use it here.
+                    // See https://github.com/image-rs/image-png/issues/567
+
                     let mut a_bpp = [0; 4];
                     let mut c_bpp = [0; 4];
-                    for (chunk, b_bpp) in current.chunks_exact_mut(4).zip(previous.chunks_exact(4))
+
+                    let mut previous = &previous[..previous.len() & !3];
+                    let current_len = current.len();
+                    let mut current = &mut current[..current_len & !3];
+
+                    while let ([c0, c1, c2, c3, c_rest @ ..], [p0, p1, p2, p3, p_rest @ ..]) =
+                        (current, previous)
+                    {
+                        current = c_rest;
+                        previous = p_rest;
+
+                        *c0 = c0.wrapping_add(filter_paeth_decode(a_bpp[0], *p0, c_bpp[0]));
+                        *c1 = c1.wrapping_add(filter_paeth_decode(a_bpp[1], *p1, c_bpp[1]));
+                        *c2 = c2.wrapping_add(filter_paeth_decode(a_bpp[2], *p2, c_bpp[2]));
+                        *c3 = c3.wrapping_add(filter_paeth_decode(a_bpp[3], *p3, c_bpp[3]));
+
+                        a_bpp = [*c0, *c1, *c2, *c3];
+                        c_bpp = [*p0, *p1, *p2, *p3];
+                    }
+                }
+                BytesPerPixel::Six => {
+                    let mut a_bpp = [0; 6];
+                    let mut c_bpp = [0; 6];
+                    for (chunk, b_bpp) in current.chunks_exact_mut(6).zip(previous.chunks_exact(6))
                     {
                         let new_chunk = [
                             chunk[0]
@@ -691,47 +636,14 @@ pub(crate) fn unfilter(
                                 .wrapping_add(filter_paeth_decode(a_bpp[2], b_bpp[2], c_bpp[2])),
                             chunk[3]
                                 .wrapping_add(filter_paeth_decode(a_bpp[3], b_bpp[3], c_bpp[3])),
+                            chunk[4]
+                                .wrapping_add(filter_paeth_decode(a_bpp[4], b_bpp[4], c_bpp[4])),
+                            chunk[5]
+                                .wrapping_add(filter_paeth_decode(a_bpp[5], b_bpp[5], c_bpp[5])),
                         ];
-                        *TryInto::<&mut [u8; 4]>::try_into(chunk).unwrap() = new_chunk;
+                        *TryInto::<&mut [u8; 6]>::try_into(chunk).unwrap() = new_chunk;
                         a_bpp = new_chunk;
                         c_bpp = b_bpp.try_into().unwrap();
-                    }
-                }
-                BytesPerPixel::Six => {
-                    #[cfg(feature = "unstable")]
-                    simd::unfilter_paeth6(previous, current);
-
-                    #[cfg(not(feature = "unstable"))]
-                    {
-                        let mut a_bpp = [0; 6];
-                        let mut c_bpp = [0; 6];
-                        for (chunk, b_bpp) in
-                            current.chunks_exact_mut(6).zip(previous.chunks_exact(6))
-                        {
-                            let new_chunk = [
-                                chunk[0].wrapping_add(filter_paeth_decode(
-                                    a_bpp[0], b_bpp[0], c_bpp[0],
-                                )),
-                                chunk[1].wrapping_add(filter_paeth_decode(
-                                    a_bpp[1], b_bpp[1], c_bpp[1],
-                                )),
-                                chunk[2].wrapping_add(filter_paeth_decode(
-                                    a_bpp[2], b_bpp[2], c_bpp[2],
-                                )),
-                                chunk[3].wrapping_add(filter_paeth_decode(
-                                    a_bpp[3], b_bpp[3], c_bpp[3],
-                                )),
-                                chunk[4].wrapping_add(filter_paeth_decode(
-                                    a_bpp[4], b_bpp[4], c_bpp[4],
-                                )),
-                                chunk[5].wrapping_add(filter_paeth_decode(
-                                    a_bpp[5], b_bpp[5], c_bpp[5],
-                                )),
-                            ];
-                            *TryInto::<&mut [u8; 6]>::try_into(chunk).unwrap() = new_chunk;
-                            a_bpp = new_chunk;
-                            c_bpp = b_bpp.try_into().unwrap();
-                        }
                     }
                 }
                 BytesPerPixel::Eight => {
@@ -768,16 +680,16 @@ pub(crate) fn unfilter(
 }
 
 fn filter_internal(
-    method: FilterType,
+    method: RowFilter,
     bpp: usize,
     len: usize,
     previous: &[u8],
     current: &[u8],
     output: &mut [u8],
-) -> FilterType {
-    use self::FilterType::*;
+) -> RowFilter {
+    use self::RowFilter::*;
 
-    // This value was chosen experimentally based on what acheived the best performance. The
+    // This value was chosen experimentally based on what achieved the best performance. The
     // Rust compiler does auto-vectorization, and 32-bytes per loop iteration seems to enable
     // the fastest code when doing so.
     const CHUNK_SIZE: usize = 32;
@@ -883,7 +795,7 @@ fn filter_internal(
                 .zip(&mut c_chunks)
             {
                 for i in 0..CHUNK_SIZE {
-                    out[i] = cur[i].wrapping_sub(filter_paeth(a[i], b[i], c[i]));
+                    out[i] = cur[i].wrapping_sub(filter_paeth_fpnge(a[i], b[i], c[i]));
                 }
             }
 
@@ -895,11 +807,11 @@ fn filter_internal(
                 .zip(b_chunks.remainder())
                 .zip(c_chunks.remainder())
             {
-                *out = cur.wrapping_sub(filter_paeth(a, b, c));
+                *out = cur.wrapping_sub(filter_paeth_fpnge(a, b, c));
             }
 
             for i in 0..bpp {
-                output[i] = current[i].wrapping_sub(filter_paeth(0, previous[i], 0));
+                output[i] = current[i].wrapping_sub(filter_paeth_fpnge(0, previous[i], 0));
             }
             Paeth
         }
@@ -907,24 +819,20 @@ fn filter_internal(
 }
 
 pub(crate) fn filter(
-    method: FilterType,
-    adaptive: AdaptiveFilterType,
+    method: Filter,
     bpp: BytesPerPixel,
     previous: &[u8],
     current: &[u8],
     output: &mut [u8],
-) -> FilterType {
-    use FilterType::*;
+) -> RowFilter {
+    use RowFilter::*;
     let bpp = bpp.into_usize();
     let len = current.len();
 
-    match adaptive {
-        AdaptiveFilterType::NonAdaptive => {
-            filter_internal(method, bpp, len, previous, current, output)
-        }
-        AdaptiveFilterType::Adaptive => {
+    match method {
+        Filter::Adaptive => {
             let mut min_sum: u64 = u64::MAX;
-            let mut filter_choice = FilterType::NoFilter;
+            let mut filter_choice = RowFilter::NoFilter;
             for &filter in [Sub, Up, Avg, Paeth].iter() {
                 filter_internal(filter, bpp, len, previous, current, output);
                 let sum = sum_buffer(output);
@@ -938,6 +846,10 @@ pub(crate) fn filter(
                 filter_internal(filter_choice, bpp, len, previous, current, output);
             }
             filter_choice
+        }
+        _ => {
+            let filter = RowFilter::from_method(method).unwrap();
+            filter_internal(filter, bpp, len, previous, current, output)
         }
     }
 }
@@ -968,7 +880,7 @@ fn sum_buffer(buf: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod test {
-    use super::{filter, unfilter, AdaptiveFilterType, BytesPerPixel, FilterType};
+    use super::*;
     use core::iter;
 
     #[test]
@@ -978,11 +890,10 @@ mod test {
         let previous: Vec<_> = iter::repeat(1).take(LEN.into()).collect();
         let current: Vec<_> = (0..LEN).collect();
         let expected = current.clone();
-        let adaptive = AdaptiveFilterType::NonAdaptive;
 
-        let roundtrip = |kind, bpp: BytesPerPixel| {
+        let roundtrip = |kind: RowFilter, bpp: BytesPerPixel| {
             let mut output = vec![0; LEN.into()];
-            filter(kind, adaptive, bpp, &previous, &current, &mut output);
+            filter(kind.into(), bpp, &previous, &current, &mut output);
             unfilter(kind, bpp, &previous, &mut output);
             assert_eq!(
                 output, expected,
@@ -992,11 +903,11 @@ mod test {
         };
 
         let filters = [
-            FilterType::NoFilter,
-            FilterType::Sub,
-            FilterType::Up,
-            FilterType::Avg,
-            FilterType::Paeth,
+            RowFilter::NoFilter,
+            RowFilter::Sub,
+            RowFilter::Up,
+            RowFilter::Avg,
+            RowFilter::Paeth,
         ];
 
         let bpps = [
@@ -1016,17 +927,33 @@ mod test {
     }
 
     #[test]
+    #[ignore] // takes ~20s without optimizations
+    fn paeth_impls_are_equivalent() {
+        for a in 0..=255 {
+            for b in 0..=255 {
+                for c in 0..=255 {
+                    let baseline = filter_paeth(a, b, c);
+                    let fpnge = filter_paeth_fpnge(a, b, c);
+                    let stbi = filter_paeth_stbi(a, b, c);
+
+                    assert_eq!(baseline, fpnge);
+                    assert_eq!(baseline, stbi);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn roundtrip_ascending_previous_line() {
         // A multiple of 8, 6, 4, 3, 2, 1
         const LEN: u8 = 240;
         let previous: Vec<_> = (0..LEN).collect();
         let current: Vec<_> = (0..LEN).collect();
         let expected = current.clone();
-        let adaptive = AdaptiveFilterType::NonAdaptive;
 
-        let roundtrip = |kind, bpp: BytesPerPixel| {
+        let roundtrip = |kind: RowFilter, bpp: BytesPerPixel| {
             let mut output = vec![0; LEN.into()];
-            filter(kind, adaptive, bpp, &previous, &current, &mut output);
+            filter(kind.into(), bpp, &previous, &current, &mut output);
             unfilter(kind, bpp, &previous, &mut output);
             assert_eq!(
                 output, expected,
@@ -1036,11 +963,11 @@ mod test {
         };
 
         let filters = [
-            FilterType::NoFilter,
-            FilterType::Sub,
-            FilterType::Up,
-            FilterType::Avg,
-            FilterType::Paeth,
+            RowFilter::NoFilter,
+            RowFilter::Sub,
+            RowFilter::Up,
+            RowFilter::Avg,
+            RowFilter::Paeth,
         ];
 
         let bpps = [

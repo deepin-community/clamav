@@ -3,7 +3,7 @@
 //! This crate provides native rust implementations of image encoding and decoding as well as some
 //! basic image manipulation functions. Additional documentation can currently also be found in the
 //! [README.md file which is most easily viewed on
-//! github](https://github.com/image-rs/image/blob/master/README.md).
+//! github](https://github.com/image-rs/image/blob/main/README.md).
 //!
 //! There are two core problems for which this library provides solutions: a unified interface for image
 //! encodings and simple generic buffers for their content. It's possible to use either feature
@@ -13,11 +13,11 @@
 //!
 //! # High level API
 //!
-//! Load images using [`io::Reader`]:
+//! Load images using [`ImageReader`](crate::ImageReader):
 //!
 //! ```rust,no_run
 //! use std::io::Cursor;
-//! use image::io::Reader as ImageReader;
+//! use image::ImageReader;
 //! # fn main() -> Result<(), image::ImageError> {
 //! # let bytes = vec![0u8];
 //!
@@ -31,7 +31,7 @@
 //!
 //! ```rust,no_run
 //! # use std::io::{Write, Cursor};
-//! # use image::{DynamicImage, ImageOutputFormat};
+//! # use image::{DynamicImage, ImageFormat};
 //! # #[cfg(feature = "png")]
 //! # fn main() -> Result<(), image::ImageError> {
 //! # let img: DynamicImage = unimplemented!();
@@ -39,7 +39,7 @@
 //! img.save("empty.jpg")?;
 //!
 //! let mut bytes: Vec<u8> = Vec::new();
-//! img2.write_to(&mut Cursor::new(&mut bytes), image::ImageOutputFormat::Png)?;
+//! img2.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)?;
 //! # Ok(())
 //! # }
 //! # #[cfg(not(feature = "png"))] fn main() {}
@@ -49,20 +49,20 @@
 //!
 //! [`save`]: enum.DynamicImage.html#method.save
 //! [`write_to`]: enum.DynamicImage.html#method.write_to
-//! [`io::Reader`]: io/struct.Reader.html
+//! [`ImageReader`]: struct.Reader.html
 //!
 //! # Image buffers
 //!
 //! The two main types for storing images:
 //! * [`ImageBuffer`] which holds statically typed image contents.
-//! * [`DynamicImage`] which is an enum over the supported ImageBuffer formats
-//!     and supports conversions between them.
+//! * [`DynamicImage`] which is an enum over the supported `ImageBuffer` formats
+//!   and supports conversions between them.
 //!
 //! As well as a few more specialized options:
 //! * [`GenericImage`] trait for a mutable image buffer.
-//! * [`GenericImageView`] trait for read only references to a GenericImage.
+//! * [`GenericImageView`] trait for read only references to a `GenericImage`.
 //! * [`flat`] module containing types for interoperability with generic channel
-//!     matrices and foreign interfaces.
+//!   matrices and foreign interfaces.
 //!
 //! [`GenericImageView`]: trait.GenericImageView.html
 //! [`GenericImage`]: trait.GenericImage.html
@@ -91,14 +91,14 @@
 //! While [`ImageDecoder`] and [`ImageDecoderRect`] give access to more advanced decoding options:
 //!
 //! ```rust,no_run
-//! # use std::io::Read;
+//! # use std::io::{BufReader, Cursor};
 //! # use image::DynamicImage;
 //! # use image::ImageDecoder;
 //! # #[cfg(feature = "png")]
 //! # fn main() -> Result<(), image::ImageError> {
 //! # use image::codecs::png::PngDecoder;
 //! # let img: DynamicImage = unimplemented!();
-//! # let reader: Box<dyn Read> = unimplemented!();
+//! # let reader: BufReader<Cursor<&[u8]>> = unimplemented!();
 //! let decoder = PngDecoder::new(&mut reader)?;
 //! let icc = decoder.icc_profile();
 //! let img = DynamicImage::from_decoder(decoder)?;
@@ -117,9 +117,7 @@
 #![deny(deprecated)]
 #![deny(missing_copy_implementations)]
 #![cfg_attr(all(test, feature = "benchmarks"), feature(test))]
-// it's a backwards compatibility break
-#![allow(clippy::wrong_self_convention, clippy::enum_variant_names)]
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[cfg(all(test, feature = "benchmarks"))]
 extern crate test;
@@ -134,22 +132,12 @@ pub use crate::color::{Luma, LumaA, Rgb, Rgba};
 
 pub use crate::error::{ImageError, ImageResult};
 
-pub use crate::image::{
-    AnimationDecoder,
-    GenericImage,
-    GenericImageView,
-    ImageDecoder,
-    ImageDecoderRect,
-    ImageEncoder,
-    ImageFormat,
-    ImageOutputFormat,
-    // Iterators
-    Pixels,
-    Progress,
-    SubImage,
-};
+pub use crate::images::generic_image::{GenericImage, GenericImageView, Pixels};
 
-pub use crate::buffer_::{
+pub use crate::images::sub_image::SubImage;
+
+pub use crate::images::buffer::{
+    ConvertColorOptions,
     GrayAlphaImage,
     GrayImage,
     // Image types
@@ -166,13 +154,21 @@ pub use crate::flat::FlatSamples;
 pub use crate::traits::{EncodableLayout, Pixel, PixelWithColorType, Primitive};
 
 // Opening and loading images
-pub use crate::dynimage::{
-    image_dimensions, load_from_memory, load_from_memory_with_format, open, save_buffer,
-    save_buffer_with_format, write_buffer_with_format,
+pub use crate::images::dynimage::{
+    image_dimensions, load_from_memory, load_from_memory_with_format, open,
+    write_buffer_with_format,
 };
-pub use crate::io::free_functions::{guess_format, load};
+pub use crate::io::free_functions::{guess_format, load, save_buffer, save_buffer_with_format};
 
-pub use crate::dynimage::DynamicImage;
+pub use crate::io::{
+    decoder::{AnimationDecoder, ImageDecoder, ImageDecoderRect},
+    encoder::ImageEncoder,
+    format::ImageFormat,
+    image_reader_type::ImageReader,
+    limits::{LimitSupport, Limits},
+};
+
+pub use crate::images::dynimage::DynamicImage;
 
 pub use crate::animation::{Delay, Frame, Frames};
 
@@ -182,13 +178,13 @@ pub mod error;
 /// Iterators and other auxiliary structure for the `ImageBuffer` type.
 pub mod buffer {
     // Only those not exported at the top-level
-    pub use crate::buffer_::{
+    pub use crate::images::buffer::{
         ConvertBuffer, EnumeratePixels, EnumeratePixelsMut, EnumerateRows, EnumerateRowsMut,
         Pixels, PixelsMut, Rows, RowsMut,
     };
 
     #[cfg(feature = "rayon")]
-    pub use crate::buffer_par::*;
+    pub use crate::images::buffer_par::*;
 }
 
 // Math utils
@@ -197,35 +193,30 @@ pub mod math;
 // Image processing functions
 pub mod imageops;
 
-// Io bindings
-pub mod io;
-
 // Buffer representations for ffi.
-pub mod flat;
+pub use crate::images::flat;
 
 /// Encoding and decoding for various image file formats.
 ///
 /// # Supported formats
 ///
-/// <!--- NOTE: Make sure to keep this table in sync with the README -->
-///
-/// | Format   | Decoding                                  | Encoding                                |
-/// | -------- | ----------------------------------------- | --------------------------------------- |
-/// | AVIF     | Only 8-bit                                | Lossy                                   |
-/// | BMP      | Yes                                       | Rgb8, Rgba8, Gray8, GrayA8              |
-/// | DDS      | DXT1, DXT3, DXT5                          | No                                      |
-/// | Farbfeld | Yes                                       | Yes                                     |
-/// | GIF      | Yes                                       | Yes                                     |
-/// | HDR      | Yes                                       | Yes                                     |
-/// | ICO      | Yes                                       | Yes                                     |
-/// | JPEG     | Baseline and progressive                  | Baseline JPEG                           |
-/// | OpenEXR  | Rgb32F, Rgba32F (no dwa compression)      | Rgb32F, Rgba32F (no dwa compression)    |
-/// | PNG      | All supported color types                 | Same as decoding                        |
-/// | PNM      | PBM, PGM, PPM, standard PAM               | Yes                                     |
-/// | QOI      | Yes                                       | Yes                                     |
-/// | TGA      | Yes                                       | Rgb8, Rgba8, Bgr8, Bgra8, Gray8, GrayA8 |
-/// | TIFF     | Baseline(no fax support) + LZW + PackBits | Rgb8, Rgba8, Gray8                      |
-/// | WebP     | Yes                                       | Rgb8, Rgba8                             |
+/// | Feature | Format   | Notes
+/// | ------- | -------- | -----
+/// | `avif`  | AVIF     | Decoding requires the `avif-native` feature, uses the libdav1d C library.
+/// | `bmp`   | BMP      |
+/// | `dds`   | DDS      | Only decoding is supported.
+/// | `exr`   | OpenEXR  |
+/// | `ff`    | Farbfeld |
+/// | `gif`   | GIF      |
+/// | `hdr`   | HDR      |
+/// | `ico`   | ICO      |
+/// | `jpeg`  | JPEG     |
+/// | `png`   | PNG      |
+/// | `pnm`   | PNM      |
+/// | `qoi`   | QOI      |
+/// | `tga`   | TGA      |
+/// | `tiff`  | TIFF     |
+/// | `webp`  | WebP     | Only lossless encoding is currently supported.
 ///
 /// ## A note on format specific features
 ///
@@ -249,16 +240,13 @@ pub mod flat;
 ///
 /// Re-exports of dependencies that reach version `1` will be discussed when it happens.
 pub mod codecs {
-    #[cfg(any(feature = "avif-encoder", feature = "avif-decoder"))]
+    #[cfg(any(feature = "avif", feature = "avif-native"))]
     pub mod avif;
     #[cfg(feature = "bmp")]
     pub mod bmp;
     #[cfg(feature = "dds")]
     pub mod dds;
-    #[cfg(feature = "dxt")]
-    #[deprecated = "DXT support will be removed or reworked in a future version. Prefer the `squish` crate instead. See https://github.com/image-rs/image/issues/1623"]
-    pub mod dxt;
-    #[cfg(feature = "farbfeld")]
+    #[cfg(feature = "ff")]
     pub mod farbfeld;
     #[cfg(feature = "gif")]
     pub mod gif;
@@ -282,16 +270,20 @@ pub mod codecs {
     pub mod tiff;
     #[cfg(feature = "webp")]
     pub mod webp;
+
+    #[cfg(feature = "dds")]
+    mod dxt;
 }
 
 mod animation;
-#[path = "buffer.rs"]
-mod buffer_;
-#[cfg(feature = "rayon")]
-mod buffer_par;
 mod color;
-mod dynimage;
-mod image;
+pub mod hooks;
+mod images;
+/// Deprecated io module the original io module has been renamed to `image_reader`.
+/// This is going to be internal.
+pub mod io;
+pub mod metadata;
+//TODO delete this module after a few releases
 mod traits;
 mod utils;
 
@@ -307,7 +299,7 @@ mod utils;
 macro_rules! insert_as_doc {
     { $content:expr } => {
         #[allow(unused_doc_comments)]
-        #[doc = $content] extern { }
+        #[doc = $content] extern "Rust" { }
     }
 }
 

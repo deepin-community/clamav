@@ -30,13 +30,8 @@ case "$1" in
   LOGDIR=/var/log/clamav
   user=clamav
 
-  # Set up the clamav user on new install
+  # Set up the clamav aliases on new install
   if [ -z "$2" ]; then
-    if ! id clamav; then
-        adduser --system --no-create-home --quiet \
-            --disabled-password --disabled-login \
-	    --shell /bin/false --group --home /var/lib/clamav clamav
-    fi
     if [ -f /etc/aliases ] || [ -L /etc/aliases ]; then
       if ! grep -qi "^clamav" /etc/aliases; then
         echo "clamav: root" >> /etc/aliases
@@ -47,8 +42,6 @@ case "$1" in
       fi
     fi
   fi
-  chown $user:$user $DATABASEDIR
-  chown $user:$user $LOGDIR
   ;;
   abort-upgrade|abort-remove|abort-deconfigure)
   ;;

@@ -1,3 +1,36 @@
+## Version 0.1.12
+
+- Further adjusted a debug assertion for TIFF compatibility. It still had one
+  of its OR conditions formulated incorrectly, relying on equality of the
+  code word mask and the size switch code. In TIFF we hit the limit of the
+  code dictionary (all 12-bit words) one code later than we would detect a
+  code switch that we need to ignore.
+
+## Version 0.1.11
+
+- Adjusted a debug assertion that handled 1-bit code sizes incorrectly in the
+  decoder (relevant for TIFF but non-standard for GIF). In that case the size
+  switch semantics are a bit messy.
+
+## Version 0.1.10
+
+- Reverted changes made in 0.1.9 to the behavior of the decoder under non
+  libtiff-compatibility mode. Trying to read the decoder with an empty output
+  buffer will at least inspect the next symbol and either error or indicate the
+  end-of-stream accordingly.
+
+## Version 0.1.9 (yanked)
+
+- Increased decoding throughput by 3—30% depending on CPU and data.
+- Added `{encode,decode}::Configuration` as builder types for their respective
+  module. They can be cheaply cloned.
+- Added `decode::Configuration::with_yield_on_full_buffer` to explicitly opt-in
+  to libtiff compatibility. The decoder will not read or interpret further
+  symbols of the decoding stream when the output buffer is full. This enables a
+  caller to stop fetching symbols and elide an end of stream marker based on
+  out-of-band length information. The decoder might otherwise error, trying to
+  interpret data that does not belong to the stream.
+
 ## Version 0.1.8
 
 - Fixed incorrect state after `Decoder::reset`

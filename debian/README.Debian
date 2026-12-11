@@ -277,7 +277,11 @@ APPARMOR PROFILES
   /etc/clamav/onupdateexecute.d, or /etc/clamav/virusevent.d directories,
   appropriate rules need to be added to the apparmor profile.
 
-  If you prefer to fully disable AppArmor confinement for
+  A common case is ScanOnAccess which for example you'd best allow via
+  a local overrides (see /etc/apparmor.d/local/README)
+    echo "capability sys_admin," >> /etc/apparmor.d/local/usr.sbin.clamd
+
+  If you instead prefer to fully disable AppArmor confinement for
   clamav-daemon or freshclam, run respectively:
 
     aa-disable /usr/sbin/clamd

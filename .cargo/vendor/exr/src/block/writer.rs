@@ -5,13 +5,10 @@ use std::fmt::Debug;
 use std::io::Seek;
 use std::iter::Peekable;
 use std::ops::Not;
-use rayon_core::{ThreadPool, ThreadPoolBuildError};
 
 use smallvec::alloc::collections::BTreeMap;
-
 use crate::block::UncompressedBlock;
-use crate::block::chunk::{Chunk};
-use crate::compression::Compression;
+use crate::block::chunk::Chunk;
 use crate::error::{Error, Result, UnitResult, usize_to_u64};
 use crate::io::{Data, Tracking, Write};
 use crate::meta::{Headers, MetaData, OffsetTables};
@@ -79,6 +76,7 @@ pub trait ChunksWriter: Sized {
         SequentialBlocksCompressor::new(meta, self)
     }
 
+    #[cfg(feature = "rayon")]
     /// Obtain a new writer that can compress blocks to chunks on multiple threads, which are then passed to this writer.
     /// Returns none if the sequential compressor should be used instead (thread pool creation failure or too large performance overhead).
     fn parallel_blocks_compressor<'w>(&'w mut self, meta: &'w MetaData) -> Option<ParallelBlocksCompressor<'w, Self>> {
@@ -100,6 +98,7 @@ pub trait ChunksWriter: Sized {
         Ok(())
     }
 
+    #[cfg(feature = "rayon")]
     /// Compresses all blocks to the file.
     /// The index of the block must be in increasing line order within the header.
     /// Obtain iterator with `MetaData::collect_ordered_blocks(...)` or similar methods.
@@ -142,7 +141,7 @@ impl<W> ChunksWriter for ChunkWriter<W> where W: Write + Seek {
             return Err(Error::invalid(format!("chunk at index {} is already written", index_in_header_increasing_y)));
         }
 
-        *chunk_index_slot = usize_to_u64(self.byte_writer.byte_position());
+        *chunk_index_slot = usize_to_u64(self.byte_writer.byte_position(), "seek position")?;
         chunk.write(&mut self.byte_writer, self.header_count)?;
         Ok(())
     }
@@ -190,7 +189,7 @@ impl<W> ChunkWriter<W> where W: Write + Seek {
     }
 
     /// Seek back to the meta data, write offset tables, and flush the byte writer.
-    /// Leaves the writer seeked to the middle of the file.
+    /// Leaves the writer seeked to the middle of the file, therefore we drop it.
     fn complete_meta_data(mut self) -> UnitResult {
         if self.chunk_indices_increasing_y.iter().flatten().any(|&index| index == 0) {
             return Err(Error::invalid("some chunks are not written yet"))
@@ -201,7 +200,7 @@ impl<W> ChunkWriter<W> where W: Write + Seek {
         self.byte_writer.seek_write_to(self.chunk_indices_byte_location.start)?;
 
         for table in self.chunk_indices_increasing_y {
-            u64::write_slice(&mut self.byte_writer, table.as_slice())?;
+            u64::write_slice_le(&mut self.byte_writer, table.as_slice())?;
         }
 
         self.byte_writer.flush()?; // make sure we catch all (possibly delayed) io errors before returning
@@ -330,15 +329,18 @@ impl<'w, W> SequentialBlocksCompressor<'w, W> where W: 'w + ChunksWriter {
     }
 }
 
+
+
 /// Compress blocks to a chunk writer with multiple threads.
+#[cfg(feature = "rayon")]
 #[derive(Debug)]
 #[must_use]
 pub struct ParallelBlocksCompressor<'w, W> {
     meta: &'w MetaData,
     sorted_writer: SortedBlocksWriter<'w, W>,
 
-    sender: flume::Sender<Result<(usize, usize, Chunk)>>,
-    receiver: flume::Receiver<Result<(usize, usize, Chunk)>>,
+    sender: std::sync::mpsc::Sender<Result<(usize, usize, Chunk)>>,
+    receiver: std::sync::mpsc::Receiver<Result<(usize, usize, Chunk)>>,
     pool: rayon_core::ThreadPool,
 
     currently_compressing_count: usize,
@@ -347,6 +349,7 @@ pub struct ParallelBlocksCompressor<'w, W> {
     next_incoming_chunk_index: usize, // used to remember original chunk order
 }
 
+#[cfg(feature = "rayon")]
 impl<'w, W> ParallelBlocksCompressor<'w, W> where W: 'w + ChunksWriter {
 
     /// New blocks writer. Returns none if sequential compression should be used.
@@ -363,9 +366,14 @@ impl<'w, W> ParallelBlocksCompressor<'w, W> where W: 'w + ChunksWriter {
     pub fn new_with_thread_pool<CreatePool>(
         meta: &'w MetaData, chunks_writer: &'w mut W, try_create_thread_pool: CreatePool)
         -> Option<Self>
-        where CreatePool: FnOnce() -> std::result::Result<ThreadPool, ThreadPoolBuildError>
+        where CreatePool: FnOnce() -> std::result::Result<rayon_core::ThreadPool, rayon_core::ThreadPoolBuildError>
     {
-        if meta.headers.iter().all(|head|head.compression == Compression::Uncompressed) {
+        use crate::compression::Compression;
+
+        let is_entirely_uncompressed = meta.headers.iter()
+            .all(|head|head.compression == Compression::Uncompressed);
+
+        if is_entirely_uncompressed {
             return None;
         }
 
@@ -379,7 +387,7 @@ impl<'w, W> ParallelBlocksCompressor<'w, W> where W: 'w + ChunksWriter {
         };
 
         let max_threads = pool.current_num_threads().max(1).min(chunks_writer.total_chunks_count()) + 2; // ca one block for each thread at all times
-        let (send, recv) = flume::unbounded(); // TODO bounded channel simplifies logic?
+        let (send, recv) = std::sync::mpsc::channel(); // TODO bounded channel simplifies logic?
 
         Some(Self {
             sorted_writer: SortedBlocksWriter::new(meta, chunks_writer),

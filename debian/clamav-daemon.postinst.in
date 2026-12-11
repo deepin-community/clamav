@@ -99,7 +99,13 @@ case "$1" in
     db_get clamav-daemon/LogSyslog || true
     LogSyslog="$RET"
     db_get clamav-daemon/LogFile || true
-    if [ "$RET" != "" ]; then
+    # The template advertises "none" as a way to disable file logging.
+    # Treat it the same as an empty answer so all downstream
+    # `[ -n "$LogFile" ]` guards skip the directive write, the touch,
+    # the chown, and the logrotate snippet. Otherwise the literal
+    # string "none" lands in /etc/clamav/clamd.conf and clamd refuses
+    # to start with: ERROR: LogFile requires full path.
+    if [ "$RET" != "" ] && [ "$RET" != "none" ]; then
       LogFile="$RET"
       db_get clamav-daemon/LogTime || true
       LogTime="$RET"
